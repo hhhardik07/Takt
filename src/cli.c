@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "takt/descriptor.h"
 #include "takt/hid.h"
 
 #define HID_SYSFS "/sys/bus/hid/devices"
@@ -27,6 +28,51 @@ static int cmd_devices(void)
 		       list[i].name[0] ? list[i].name : "(unknown)");
 	free(list);
 	return 0;
+}
+
+static const char *report_type_name(enum takt_report_type t)
+{
+	switch (t) {
+	case TAKT_INPUT:
+		return "input";
+	case TAKT_OUTPUT:
+		return "output";
+	case TAKT_FEATURE:
+		return "feature";
+	}
+	return "?";
+}
+
+// Descriptor diagnostics: parse the raw bytes into IR and print a summary.
+static void print_descriptor_ir(const unsigned char *desc, int len)
+{
+	struct takt_descriptor d;
+	size_t i, j;
+	int err;
+
+	err = takt_descriptor_parse(desc, len, &d);
+	if (err) {
+		fprintf(stderr, "parsed IR: rejected (%s)\n", strerror(-err));
+		return;
+	}
+	printf("class:   %s\n", d.device_class);
+	for (i = 0; i < d.report_count; i++) {
+		const struct takt_report *r = &d.reports[i];
+
+		printf("  %s report %u: %u bits\n", report_type_name(r->type),
+		       r->id, r->payload_bits);
+		for (j = 0; j < r->field_count; j++) {
+			const struct takt_field *f = &r->fields[j];
+
+			printf("    %-10s %02x:%02x off %3u size %2u x%u %s%s%s\n",
+			       f->name, f->usage_page, f->usage, f->bit_offset,
+			       f->bit_size, f->count,
+			       f->kind == TAKT_ARRAY ? "array" : "var",
+			       f->is_signed ? " signed" : "",
+			       f->relative ? " rel" : "");
+		}
+	}
+	takt_descriptor_free(&d);
 }
 
 static int cmd_inspect(int id)
@@ -57,6 +103,7 @@ static int cmd_inspect(int id)
 		printf("%02x%s", desc[i], (i + 1) % 16 == 0 ? "\n" : " ");
 	if (len % 16)
 		printf("\n");
+	print_descriptor_ir(desc, len);
 	free(desc);
 	return 0;
 }
