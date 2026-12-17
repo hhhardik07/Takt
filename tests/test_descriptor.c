@@ -35,6 +35,19 @@ static const unsigned char keyboard_desc[] = {
 	0xFF, 0x00, 0x95, 0x06, 0x81, 0x00, 0xC0,
 };
 
+// Generic 7-byte gamepad: 4 absolute axes, hat, 10 buttons, padding.
+static const unsigned char gamepad_desc[] = {
+	0x05, 0x01, 0x09, 0x05, 0xA1, 0x01,
+	0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x35,
+	0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x04, 0x81, 0x02,
+	0x09, 0x39, 0x15, 0x00, 0x25, 0x07, 0x75, 0x04, 0x95, 0x01, 0x81, 0x42,
+	0x75, 0x04, 0x95, 0x01, 0x81, 0x03,
+	0x05, 0x09, 0x19, 0x01, 0x29, 0x0A, 0x15, 0x00, 0x25, 0x01,
+	0x75, 0x01, 0x95, 0x0A, 0x81, 0x02,
+	0x75, 0x06, 0x95, 0x01, 0x81, 0x03,
+	0xC0,
+};
+
 static struct takt_report *find_report(struct takt_descriptor *d,
 				       enum takt_report_type type, unsigned int id)
 {
@@ -107,6 +120,32 @@ static void test_keyboard(void)
 	takt_descriptor_free(&d);
 }
 
+static void test_gamepad(void)
+{
+	struct takt_descriptor d;
+	struct takt_report *r;
+
+	CHECK(takt_descriptor_parse(gamepad_desc, sizeof(gamepad_desc), &d) == 0);
+	CHECK(strcmp(d.device_class, "gamepad") == 0);
+	CHECK(d.report_count == 1);
+
+	r = find_report(&d, TAKT_INPUT, 0);
+	CHECK(r != NULL);
+	if (r) {
+		CHECK(r->payload_bits == 56);	// 4 axes + hat + pad + 10 buttons + pad
+		CHECK(r->field_count == 15);	// 4 axes + hat + 10 buttons
+		CHECK(strcmp(r->fields[0].name, "x") == 0);
+		CHECK(r->fields[0].logical_max == 255);
+		CHECK(!r->fields[0].relative);	// absolute
+		CHECK(strcmp(r->fields[4].name, "hat") == 0);
+		CHECK(r->fields[4].bit_offset == 32);
+		CHECK(r->fields[4].bit_size == 4);
+		CHECK(r->fields[5].usage_page == 0x09);
+		CHECK(r->fields[5].bit_offset == 40);	// after hat + padding
+	}
+	takt_descriptor_free(&d);
+}
+
 static void expect_reject(const unsigned char *desc, size_t len, int err)
 {
 	struct takt_descriptor d;
@@ -125,8 +164,8 @@ static void test_rejections(void)
 	static const unsigned char range_bomb[] = { 0x05, 0x01, 0x1A, 0x00,
 						    0x00, 0x2A, 0xFF, 0xFF };
 	static const unsigned char oversized[] = { 0x05, 0x01, 0x09, 0x30,
-						   0x75, 0x80, 0x95, 0xFF,
-						   0x81, 0x02 };
+						   0x75, 0x80, 0x96, 0xFF,
+						   0x03, 0x81, 0x02 };
 
 	expect_reject(truncated, sizeof(truncated), -EINVAL);
 	expect_reject(unclosed, sizeof(unclosed), -EINVAL);
@@ -165,12 +204,43 @@ static void test_fuzz(void)
 	}
 }
 
+// Mutations of a valid descriptor: bit flips and truncation - closer to real
+// malformed devices than pure random bytes.
+static void test_fuzz_mutations(void)
+{
+	unsigned int seed = 987654321;
+	int iter, i;
+
+	for (iter = 0; iter < 2000; iter++) {
+		struct takt_descriptor d;
+		unsigned char buf[sizeof(mouse_desc)];
+		size_t len;
+		int err;
+
+		memcpy(buf, mouse_desc, sizeof(buf));
+		seed = seed * 1103515245 + 12345;
+		len = 1 + seed % sizeof(buf);
+		for (i = 0; i < 4; i++) {
+			seed = seed * 1103515245 + 12345;
+			buf[seed % len] ^= 1u << ((seed >> 8) % 8);
+		}
+		err = takt_descriptor_parse(buf, len, &d);
+		CHECK(err <= 0);
+		if (err == 0)
+			takt_descriptor_free(&d);
+		else
+			CHECK(d.report_count == 0);
+	}
+}
+
 int main(void)
 {
 	test_mouse();
 	test_keyboard();
+	test_gamepad();
 	test_rejections();
 	test_fuzz();
+	test_fuzz_mutations();
 
 	if (failures) {
 		fprintf(stderr, "%d check(s) failed\n", failures);
