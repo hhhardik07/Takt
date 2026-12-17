@@ -1,5 +1,5 @@
-// Phase 0 PoC: count HID reports without touching them.
-// Proves attach/observe/detach on a UHID device before any real transform exists.
+
+// attaching the /observe/detach on a UHID device before any real transform exists. idk ts its gonna work or not
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
@@ -23,11 +23,11 @@ int BPF_PROG(observe_event, struct hid_bpf_ctx *hid_ctx, enum hid_report_type ty
 	if (count)
 		__sync_fetch_and_add(count, 1);
 
-	// pass the report through unchanged
+	//pass the report through unchanged
 	return hid_ctx->size;
 }
 
-// hid_id is the first member, so userspace writes it at offset 0 of the
+//hid_id is the first member, so userspace writes it at offset 0 of the
 // struct_ops map's initial value (see src/uhid_poc.c).
 _Static_assert(__builtin_offsetof(struct hid_bpf_ops, hid_id) == 0,
 	       "hid_id must stay the first member of struct hid_bpf_ops");
