@@ -1,5 +1,7 @@
-// takt CLI - Phase 1: device discovery only.
+// takt CLI - Phase 1: device discovery and hotplug monitoring.
 #include <errno.h>
+#include <libudev.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -59,9 +61,68 @@ static int cmd_inspect(int id)
 	return 0;
 }
 
+// Prints HID add/remove events until interrupted (Ctrl-C).
+static int cmd_monitor(void)
+{
+	struct udev *udev;
+	struct udev_monitor *mon;
+	struct pollfd pfd;
+
+	udev = udev_new();
+	if (!udev) {
+		fprintf(stderr, "cannot create udev context\n");
+		return 1;
+	}
+	mon = udev_monitor_new_from_netlink(udev, "udev");
+	if (!mon) {
+		fprintf(stderr, "cannot create udev monitor\n");
+		udev_unref(udev);
+		return 1;
+	}
+	udev_monitor_filter_add_match_subsystem_devtype(mon, "hid", NULL);
+	if (udev_monitor_enable_receiving(mon)) {
+		fprintf(stderr, "cannot enable udev monitor\n");
+		udev_monitor_unref(mon);
+		udev_unref(udev);
+		return 1;
+	}
+
+	pfd = (struct pollfd){ .fd = udev_monitor_get_fd(mon), .events = POLLIN };
+	printf("watching HID devices (Ctrl-C to stop)\n");
+	fflush(stdout);
+	for (;;) {
+		struct udev_device *dev;
+		const char *action, *sysname, *name;
+
+		if (poll(&pfd, 1, -1) < 0) {
+			if (errno == EINTR)
+				continue;
+			perror("poll");
+			break;
+		}
+		dev = udev_monitor_receive_device(mon);
+		if (!dev)
+			continue;
+		action = udev_device_get_action(dev);
+		sysname = udev_device_get_sysname(dev);
+		name = udev_device_get_property_value(dev, "HID_NAME");
+		if (action && sysname)
+			printf("%-6s %s %s\n", action, sysname, name ? name : "");
+		fflush(stdout);
+		udev_device_unref(dev);
+	}
+
+	udev_monitor_unref(mon);
+	udev_unref(udev);
+	return 0;
+}
+
 static void usage(void)
 {
-	fprintf(stderr, "usage: takt devices\n       takt inspect <hid_id>\n");
+	fprintf(stderr,
+		"usage: takt devices\n"
+		"       takt inspect <hid_id>\n"
+		"       takt monitor\n");
 }
 
 int main(int argc, char **argv)
@@ -70,6 +131,8 @@ int main(int argc, char **argv)
 		return cmd_inspect(atoi(argv[2]));
 	if (argc == 2 && strcmp(argv[1], "devices") == 0)
 		return cmd_devices();
+	if (argc == 2 && strcmp(argv[1], "monitor") == 0)
+		return cmd_monitor();
 	usage();
 	return 1;
 }
