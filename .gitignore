@@ -1,2 +1,11 @@
 # Vibe-Wise session state (local learning notes)
 .vibe-wise/
+
+# Generated build artifacts
+vmlinux.h
+*.bpf.o
+*.skel.h
+uhid_poc
+
+# Graphify output
+graphify-out/
