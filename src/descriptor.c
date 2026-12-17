@@ -14,10 +14,13 @@
 
 // Hard limits - the spec's "no OOB parsing, no uncontrolled allocation".
 #define MAX_DESCRIPTOR_LEN	65536
-#define MAX_REPORT_BITS		4096
+#define MAX_REPORT_BITS		65536	// real vendor feature reports reach ~9K bits
 #define MAX_REPORT_SIZE		128
-#define MAX_FIELDS		1024
-#define MAX_USAGES		256
+#define MAX_FIELDS		16384	// real touchpads declare >1K fields per report
+// shortcut: usage ranges are expanded eagerly, capped at 4096 entries;
+// real vendor-defined ranges reach ~600. Upgrade to lazy range entries
+// if a real device ever exceeds this.
+#define MAX_USAGES		4096
 #define MAX_COLLECTION_DEPTH	16
 #define MAX_GLOBAL_STACK	8
 
