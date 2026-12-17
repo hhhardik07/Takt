@@ -14,8 +14,8 @@ DESC_TEST := tests/test_descriptor
 
 all: $(TAKT) $(TARGET)
 
-$(TAKT): src/cli.c src/hid.c include/takt/hid.h
-	$(CC) -g -O2 -Iinclude -o $@ src/cli.c src/hid.c -ludev
+$(TAKT): src/cli.c src/hid.c src/descriptor.c include/takt/hid.h include/takt/descriptor.h
+	$(CC) -g -O2 -Iinclude -o $@ src/cli.c src/hid.c src/descriptor.c -ludev
 
 $(TEST): tests/test_hid.c src/hid.c include/takt/hid.h
 	$(CC) -g -O2 -Iinclude -o $@ tests/test_hid.c src/hid.c
