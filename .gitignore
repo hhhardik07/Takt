@@ -8,6 +8,7 @@ vmlinux.h
 /uhid_poc
 /takt
 /tests/test_hid
+/tests/test_descriptor
 
 # Graphify output
 graphify-out/
