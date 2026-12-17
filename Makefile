@@ -10,6 +10,7 @@ SKEL      := observe.skel.h
 TARGET    := uhid_poc
 TAKT      := takt
 TEST      := tests/test_hid
+DESC_TEST := tests/test_descriptor
 
 all: $(TAKT) $(TARGET)
 
@@ -19,8 +20,12 @@ $(TAKT): src/cli.c src/hid.c include/takt/hid.h
 $(TEST): tests/test_hid.c src/hid.c include/takt/hid.h
 	$(CC) -g -O2 -Iinclude -o $@ tests/test_hid.c src/hid.c
 
-test: $(TEST)
+$(DESC_TEST): tests/test_descriptor.c src/descriptor.c include/takt/descriptor.h
+	$(CC) -g -O2 -Iinclude -o $@ tests/test_descriptor.c src/descriptor.c
+
+test: $(TEST) $(DESC_TEST)
 	./$(TEST)
+	./$(DESC_TEST)
 
 $(VMLINUX_H):
 	bpftool btf dump file /sys/kernel/btf/vmlinux format c > $@
@@ -35,6 +40,6 @@ $(TARGET): src/uhid_poc.c $(SKEL)
 	$(CC) -g -O2 -I. -o $@ $< -lbpf -lelf -lz
 
 clean:
-	rm -f $(VMLINUX_H) $(BPF_OBJ) $(SKEL) $(TARGET) $(TAKT) $(TEST)
+	rm -f $(VMLINUX_H) $(BPF_OBJ) $(SKEL) $(TARGET) $(TAKT) $(TEST) $(DESC_TEST)
 
 .PHONY: all clean test
