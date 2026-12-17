@@ -14,7 +14,7 @@ TEST      := tests/test_hid
 all: $(TAKT) $(TARGET)
 
 $(TAKT): src/cli.c src/hid.c include/takt/hid.h
-	$(CC) -g -O2 -Iinclude -o $@ src/cli.c src/hid.c
+	$(CC) -g -O2 -Iinclude -o $@ src/cli.c src/hid.c -ludev
 
 $(TEST): tests/test_hid.c src/hid.c include/takt/hid.h
 	$(CC) -g -O2 -Iinclude -o $@ tests/test_hid.c src/hid.c
