@@ -5,7 +5,9 @@
 vmlinux.h
 *.bpf.o
 *.skel.h
-uhid_poc
+/uhid_poc
+/takt
+/tests/test_hid
 
 # Graphify output
 graphify-out/
