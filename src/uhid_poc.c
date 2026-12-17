@@ -1,4 +1,4 @@
-// Phase 0 PoC: prove the HID-BPF chain end to end on a UHID virtual mouse.
+//opens a udev monitor socket fed by the kernels uevent sttream
 //
 //   compile -> load -> attach -> observe -> detach -> normal processing resumes
 //
@@ -6,7 +6,7 @@
 //   1. create a virtual HID mouse over /dev/uhid (we own descriptor and reports)
 //   2. find its HID system id in /sys/bus/hid/devices
 //   3. load the struct_ops program bound to that id, attach the link
-//   4. send a report: the hook's counter must move
+//   4. send a report: the hooks counter must move
 //   5. destroy the link, send again: counter frozen, evdev still delivers REL_X
 #include <dirent.h>
 #include <errno.h>
