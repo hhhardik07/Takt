@@ -40,7 +40,7 @@ static int parse_entry(const char *base, const char *entry,
 	char uevent[PATH_MAX + 8];
 	int id;
 
-	if (sscanf(entry, "%x:%x:%x.%d", &bus, &vendor, &product, &id) != 4)
+	if (sscanf(entry, "%x:%x:%x.%x", &bus, &vendor, &product, &id) != 4)
 		return -1;
 
 	memset(h, 0, sizeof(*h));
