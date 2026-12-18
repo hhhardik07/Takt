@@ -1,5 +1,3 @@
-//opens a udev monitor socket fed by the kernels uevent sttream
-//
 //   compile -> load -> attach -> observe -> detach -> normal processing resumes
 //
 // Flow:
@@ -168,20 +166,6 @@ static int send_report(int fd, int buttons, int dx)
 	return write(fd, &ev, sizeof(ev)) < 0 ? -1 : 0;
 }
 
-static int wait_rel_x(int fd, int timeout_ms)
-{
-	struct pollfd pfd = { .fd = fd, .events = POLLIN };
-	struct input_event iev;
-
-	while (poll(&pfd, 1, timeout_ms) > 0) {
-		while (read(fd, &iev, sizeof(iev)) == sizeof(iev)) {
-			if (iev.type == EV_REL && iev.code == REL_X)
-				return 0;
-		}
-	}
-	return -1;
-}
-
 static __u64 read_count(struct observe_bpf *skel)
 {
 	__u32 key = 0;
@@ -222,6 +206,14 @@ static int read_move(int fd, int *x, int *button, int timeout_ms)
 		}
 	}
 	return got_syn ? 0 : -1;
+}
+
+// Waits for the next REL_X report; same reader, outputs ignored.
+static int wait_rel_x(int fd, int timeout_ms)
+{
+	int x, button;
+
+	return read_move(fd, &x, &button, timeout_ms);
 }
 
 // Phase 3: attach the transform, verify scale / invert / clamp / bit
