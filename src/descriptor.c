@@ -142,10 +142,15 @@ static int field_add(struct parser *p, struct takt_report *r,
 	if (r->payload_bits + g->report_size * count > MAX_REPORT_BITS)
 		return -ERANGE;
 
-	f = realloc(r->fields, (r->field_count + 1) * sizeof(*f));
-	if (!f)
-		return -ENOMEM;
-	r->fields = f;
+	if (r->field_count == r->fields_capacity) {
+		size_t cap = r->fields_capacity ? r->fields_capacity * 2 : 16;
+		struct takt_field *tmp = realloc(r->fields, cap * sizeof(*tmp));
+
+		if (!tmp)
+			return -ENOMEM;
+		r->fields = tmp;
+		r->fields_capacity = cap;
+	}
 	f = &r->fields[r->field_count++];
 	memset(f, 0, sizeof(*f));
 
