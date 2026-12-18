@@ -5,8 +5,8 @@ CLANG ?= clang
 CC    ?= gcc
 
 VMLINUX_H := vmlinux.h
-BPF_OBJ   := observe.bpf.o
-SKEL      := observe.skel.h
+BPF_OBJS  := observe.bpf.o mouse_transform.bpf.o
+SKELS     := observe.skel.h mouse_transform.skel.h
 TARGET    := uhid_poc
 TAKT      := takt
 TEST      := tests/test_hid
@@ -30,16 +30,16 @@ test: $(TEST) $(DESC_TEST)
 $(VMLINUX_H):
 	bpftool btf dump file /sys/kernel/btf/vmlinux format c > $@
 
-$(BPF_OBJ): bpf/observe.bpf.c $(VMLINUX_H)
-	$(CLANG) -g -O2 -target bpf -D__TARGET_ARCH_x86 -I. -c $< -o $@
+%.bpf.o: bpf/%.bpf.c $(VMLINUX_H) include/takt/bpf_config.h
+	$(CLANG) -g -O2 -target bpf -D__TARGET_ARCH_x86 -I. -Iinclude -c $< -o $@
 
-$(SKEL): $(BPF_OBJ)
+%.skel.h: %.bpf.o
 	bpftool gen skeleton $< > $@
 
-$(TARGET): src/uhid_poc.c $(SKEL)
-	$(CC) -g -O2 -I. -o $@ $< -lbpf -lelf -lz
+$(TARGET): src/uhid_poc.c $(SKELS) include/takt/bpf_config.h
+	$(CC) -g -O2 -I. -Iinclude -o $@ $< -lbpf -lelf -lz
 
 clean:
-	rm -f $(VMLINUX_H) $(BPF_OBJ) $(SKEL) $(TARGET) $(TAKT) $(TEST) $(DESC_TEST)
+	rm -f $(VMLINUX_H) $(BPF_OBJS) $(SKELS) $(TARGET) $(TAKT) $(TEST) $(DESC_TEST)
 
 .PHONY: all clean test
