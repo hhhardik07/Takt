@@ -64,13 +64,16 @@ int main(void)
 	}
 	make_device(root, "0003:1209:0001.0005", "Fake Mouse", desc, sizeof(desc));
 	make_device(root, "0003:1209:0001.0003", "Fake Keyboard", desc, sizeof(desc));
+	make_device(root, "0003:1209:0001.000D", "Hex Id Mouse", desc, sizeof(desc));
 	make_device(root, "not-a-device", "", NULL, 0);
 
 	n = hid_list(root, &list);
-	CHECK(n == 2);
-	if (n == 2) {
+	CHECK(n == 3);
+	if (n == 3) {
 		CHECK(list[0].id == 3);			// sorted by id
 		CHECK(list[1].id == 5);
+		CHECK(list[2].id == 13);			// .000D is hex, not decimal
+		CHECK(strcmp(list[2].name, "Hex Id Mouse") == 0);
 		CHECK(strcmp(list[1].name, "Fake Mouse") == 0);
 		CHECK(list[1].vendor == 0x1209);
 		CHECK(list[1].product == 0x0001);
