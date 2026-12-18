@@ -15,7 +15,9 @@ struct takt_field_cfg {
 	int scale_den;			// 0 = invalid, leave field untouched
 	unsigned char is_signed;
 	unsigned char invert;
-	unsigned char pad[2];
+	unsigned char relative;
+	unsigned char pad[1];
+	int dead_zone;			// 0 = disabled; applied around the axis centre
 };
 
 struct takt_report_cfg {
