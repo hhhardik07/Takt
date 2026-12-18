@@ -28,42 +28,54 @@ struct {
 // BPF ISA has no signed division: divide the magnitudes, reapply the sign.
 // The pure math all lives in takt/transform_math.h so userspace can unit-test
 // it: field_extract / field_store / field_clamp / signed_div / apply_field.
+// Applies the configured fields to one report. size is the compile-time
+// report size of the caller's branch, which is what the verifier can prove.
+static __always_inline void transform_fields(__u8 *data,
+					    const struct takt_report_cfg *cfg,
+					    __u32 size)
+{
+	__u32 payload = cfg->payload_size;
+
+	if (payload > size)
+		payload = size;
+	// The map is a trust boundary: userspace validates, the program
+	// re-checks. Memory safety comes from the constant size above.
+	if (cfg->x.bit_offset + cfg->x.bit_size <= payload * 8)
+		takt_apply_field(data, size, &cfg->x);
+	if (cfg->y.bit_offset + cfg->y.bit_size <= payload * 8)
+		takt_apply_field(data, size, &cfg->y);
+}
+
 SEC("struct_ops/hid_device_event")
 int BPF_PROG(transform_event, struct hid_bpf_ctx *hid_ctx,
 	     enum hid_report_type type, __u64 ts)
 {
-	__u32 key = 0, size;
+	__u32 key = 0;
 	struct takt_report_cfg *cfg;
 	__u8 *data;
 
 	if (type != HID_INPUT_REPORT)
 		return hid_ctx->size;
 
-	// hid_bpf_get_data needs a constant size and a jump table would lose that
-	// constant in the verifier, so pin one supported report size for now.
-	// shortcut: 3-byte mouse reports only; add a branch per size when a real
-	// device needs another.
-	if (hid_ctx->size != 3)
-		return hid_ctx->size;
-	data = hid_bpf_get_data(hid_ctx, 0, 3);
-	if (!data)
-		return hid_ctx->size;
-
 	cfg = bpf_map_lookup_elem(&report_cfg, &key);
 	if (!cfg || !cfg->supported || cfg->payload_size == 0)
 		return hid_ctx->size;
-	// after the pin above this proves payload_size <= 3 to the verifier
 	if (cfg->payload_size > hid_ctx->size)
 		return hid_ctx->size;
 
-	size = cfg->payload_size;
-	// The map is a trust boundary: userspace validates, the program re-checks.
-	// The payload check is policy; the memory bound below is the pinned
-	// constant, which is all the verifier can prove.
-	if (cfg->x.bit_offset + cfg->x.bit_size <= size * 8)
-		takt_apply_field(data, 3, &cfg->x);
-	if (cfg->y.bit_offset + cfg->y.bit_size <= size * 8)
-		takt_apply_field(data, 3, &cfg->y);
+	// hid_bpf_get_data needs a constant size, and a jump table would lose
+	// the per-case constant in the verifier, so each supported report size
+	// gets its own inlined branch.
+	// shortcut: 3- and 6-byte reports; add a branch per size as needed.
+	if (hid_ctx->size == 3) {
+		data = hid_bpf_get_data(hid_ctx, 0, 3);
+		if (data)
+			transform_fields(data, cfg, 3);
+	} else if (hid_ctx->size == 6) {
+		data = hid_bpf_get_data(hid_ctx, 0, 6);
+		if (data)
+			transform_fields(data, cfg, 6);
+	}
 
 	return hid_ctx->size;
 }
