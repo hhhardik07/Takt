@@ -25,7 +25,9 @@
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 
+#include "takt/bpf_config.h"
 #include "observe.skel.h"
+#include "mouse_transform.skel.h"
 
 #define DEVICE_NAME "Takt virtual mouse"
 #define VENDOR_ID   0x1209
@@ -114,7 +116,8 @@ static int find_hid_id(void)
 			unsigned int bus, vendor, product;
 			int id;
 
-			if (sscanf(de->d_name, "%x:%x:%x.%d", &bus, &vendor, &product, &id) != 4)
+			// the HID system id is the hex suffix: .000D is 13
+			if (sscanf(de->d_name, "%x:%x:%x.%x", &bus, &vendor, &product, &id) != 4)
 				continue;
 			if (vendor == VENDOR_ID && product == PRODUCT_ID) {
 				closedir(dir);
@@ -152,13 +155,13 @@ static int find_event_fd(void)
 	return -1;
 }
 
-static int send_report(int fd, int dx)
+static int send_report(int fd, int buttons, int dx)
 {
 	struct uhid_event ev = {};
 
 	ev.type = UHID_INPUT2;
 	ev.u.input2.size = 3;
-	ev.u.input2.data[0] = 0;			// buttons
+	ev.u.input2.data[0] = (unsigned char)buttons;
 	ev.u.input2.data[1] = (unsigned char)dx;	// X
 	ev.u.input2.data[2] = 0;			// Y
 
@@ -188,6 +191,147 @@ static __u64 read_count(struct observe_bpf *skel)
 	return value;
 }
 
+// Discards queued evdev events so read_move only sees the next report.
+static void drain_events(int fd)
+{
+	struct input_event iev;
+
+	while (read(fd, &iev, sizeof(iev)) == sizeof(iev))
+		;
+}
+
+// Reads one evdev report: REL_X movement and BTN_LEFT state, up to SYN.
+static int read_move(int fd, int *x, int *button, int timeout_ms)
+{
+	struct pollfd pfd = { .fd = fd, .events = POLLIN };
+	struct input_event iev;
+	int got_syn = 0;
+
+	*x = 0;
+	*button = 0;
+	while (!got_syn && poll(&pfd, 1, timeout_ms) > 0) {
+		while (read(fd, &iev, sizeof(iev)) == sizeof(iev)) {
+			if (iev.type == EV_REL && iev.code == REL_X)
+				*x = iev.value;
+			else if (iev.type == EV_KEY && iev.code == BTN_LEFT)
+				*button = iev.value;
+			else if (iev.type == EV_SYN) {
+				got_syn = 1;
+				break;
+			}
+		}
+	}
+	return got_syn ? 0 : -1;
+}
+
+// Phase 3: attach the transform, verify scale / invert / clamp / bit
+// preservation and live config updates, then detach and verify the original
+// behaviour is restored.
+static int run_transform(int uhid_fd, int event_fd, int hid_id)
+{
+	struct takt_report_cfg cfg = {
+		.supported = 1,
+		.payload_size = 3,
+		.x = { .bit_offset = 8, .bit_size = 8, .logical_min = -127,
+		       .logical_max = 127, .scale_num = 2, .scale_den = 1,
+		       .is_signed = 1, .invert = 0 },
+		.y = { .bit_offset = 16, .bit_size = 8, .logical_min = -127,
+		       .logical_max = 127, .scale_num = 2, .scale_den = 1,
+		       .is_signed = 1, .invert = 0 },
+	};
+	struct mouse_transform_bpf *skel = NULL;
+	struct bpf_link *link = NULL;
+	int *hid_id_field, fd, x, button, err = -1;
+	size_t sz = 0;
+	__u32 key = 0;
+
+	skel = mouse_transform_bpf__open();
+	if (!skel) {
+		fprintf(stderr, "transform: open failed\n");
+		return -1;
+	}
+	hid_id_field = bpf_map__initial_value(skel->maps.hid_ops, &sz);
+	if (!hid_id_field || sz < sizeof(int)) {
+		fprintf(stderr, "transform: cannot access struct_ops initial value\n");
+		goto out;
+	}
+	*hid_id_field = hid_id;
+	if (mouse_transform_bpf__load(skel)) {
+		fprintf(stderr, "transform: load failed\n");
+		goto out;
+	}
+	fd = bpf_map__fd(skel->maps.report_cfg);
+	if (bpf_map_update_elem(fd, &key, &cfg, BPF_ANY)) {
+		perror("transform: config update");
+		goto out;
+	}
+	link = bpf_map__attach_struct_ops(skel->maps.hid_ops);
+	if (!link) {
+		perror("transform: attach");
+		goto out;
+	}
+
+	// scale: 10 * 2 = 20
+	drain_events(event_fd);
+	send_report(uhid_fd, 0, 10);
+	if (read_move(event_fd, &x, &button, 500) || x != 20) {
+		fprintf(stderr, "transform: scale expected 20, got %d\n", x);
+		goto out;
+	}
+
+	// live config update (no reload): invert, scale 1 -> -10
+	cfg.x.invert = 1;
+	cfg.x.scale_num = 1;
+	bpf_map_update_elem(fd, &key, &cfg, BPF_ANY);
+	drain_events(event_fd);
+	send_report(uhid_fd, 0, 10);
+	if (read_move(event_fd, &x, &button, 500) || x != -10) {
+		fprintf(stderr, "transform: invert expected -10, got %d\n", x);
+		goto out;
+	}
+
+	// clamp: 100 * 4 = 400 -> logical/representable max 127
+	cfg.x.invert = 0;
+	cfg.x.scale_num = 4;
+	bpf_map_update_elem(fd, &key, &cfg, BPF_ANY);
+	drain_events(event_fd);
+	send_report(uhid_fd, 0, 100);
+	if (read_move(event_fd, &x, &button, 500) || x != 127) {
+		fprintf(stderr, "transform: clamp expected 127, got %d\n", x);
+		goto out;
+	}
+
+	// preserve unrelated bits: the button survives the X rewrite
+	cfg.x.scale_num = 2;
+	bpf_map_update_elem(fd, &key, &cfg, BPF_ANY);
+	drain_events(event_fd);
+	send_report(uhid_fd, 1, 10);
+	if (read_move(event_fd, &x, &button, 500) || x != 20 || button != 1) {
+		fprintf(stderr, "transform: preserve expected x=20 button=1, got x=%d button=%d\n",
+			x, button);
+		goto out;
+	}
+
+	// detach: original behaviour restored
+	bpf_link__destroy(link);
+	link = NULL;
+	drain_events(event_fd);
+	send_report(uhid_fd, 0, 10);
+	if (read_move(event_fd, &x, &button, 500) || x != 10) {
+		fprintf(stderr, "transform: detach expected 10, got %d\n", x);
+		goto out;
+	}
+
+	printf("transform: scale, invert, clamp, bit preservation, live config, detach - verified\n");
+	err = 0;
+out:
+	if (link)
+		bpf_link__destroy(link);
+	if (skel)
+		mouse_transform_bpf__destroy(skel);
+	return err;
+}
+
 int main(void)
 {
 	struct rlimit rl = { RLIM_INFINITY, RLIM_INFINITY };
@@ -210,6 +354,15 @@ int main(void)
 		goto out;
 	}
 	printf("hid_id = %d\n", hid_id);
+	fflush(stdout);
+
+	// The evdev node only exists once hid-input has bound; attaching BPF to a
+	// device that isn't fully up races the driver bind.
+	event_fd = find_event_fd();
+	if (event_fd < 0) {
+		fprintf(stderr, "no evdev node for the virtual mouse\n");
+		goto out;
+	}
 
 	skel = observe_bpf__open();
 	if (!skel) {
@@ -237,7 +390,7 @@ int main(void)
 		goto out;
 	}
 
-	send_report(uhid_fd, 5);
+	send_report(uhid_fd, 0, 5);
 	sleep_ms(100);
 	attached = read_count(skel);
 	printf("attached: report counter = %llu\n", (unsigned long long)attached);
@@ -245,22 +398,22 @@ int main(void)
 	bpf_link__destroy(link);
 	link = NULL;
 
-	send_report(uhid_fd, 7);
+	send_report(uhid_fd, 0, 7);
 	sleep_ms(100);
 	detached = read_count(skel);
 	printf("detached: report counter = %llu\n", (unsigned long long)detached);
 
-	event_fd = find_event_fd();
-	if (event_fd < 0) {
-		fprintf(stderr, "no evdev node for the virtual mouse\n");
-		goto out;
-	}
-	send_report(uhid_fd, 9);
+	send_report(uhid_fd, 0, 9);
 	if (wait_rel_x(event_fd, 1000)) {
 		fprintf(stderr, "no REL_X event after detach - normal processing did not resume\n");
 		goto out;
 	}
 	printf("evdev still delivers REL_X after detach\n");
+
+	if (run_transform(uhid_fd, event_fd, hid_id)) {
+		err = 1;
+		goto out;
+	}
 
 	if (attached == 0 || detached != attached) {
 		fprintf(stderr, "FAIL: counter did not move while attached, or moved after detach\n");
