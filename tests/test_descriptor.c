@@ -195,7 +195,6 @@ static void test_fuzz(void)
 		err = takt_descriptor_parse(buf, len, &d);
 		CHECK(err <= 0);
 		if (err == 0) {
-			CHECK(d.report_count > 0 || d.report_count == 0);
 			takt_descriptor_free(&d);
 		} else {
 			CHECK(d.report_count == 0);
