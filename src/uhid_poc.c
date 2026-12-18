@@ -61,6 +61,21 @@ static const unsigned char mouse_desc[] = {
 	0xC0,		// End Collection
 };
 
+// 6-byte absolute gamepad: X/Y/Z/Rz (0..255), hat, 8 buttons.
+static const unsigned char gamepad_desc[] = {
+	0x05, 0x01, 0x09, 0x05, 0xA1, 0x01,
+	0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x35,
+	0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x04, 0x81, 0x02,
+	0x09, 0x39, 0x15, 0x00, 0x25, 0x07, 0x75, 0x04, 0x95, 0x01, 0x81, 0x42,
+	0x75, 0x04, 0x95, 0x01, 0x81, 0x03,
+	0x05, 0x09, 0x19, 0x01, 0x29, 0x08, 0x15, 0x00, 0x25, 0x01,
+	0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+	0xC0,
+};
+
+#define GAMEPAD_NAME "Takt virtual pad"
+#define GAMEPAD_PRODUCT 0x0002
+
 static void sleep_ms(int ms)
 {
 	struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
@@ -68,7 +83,17 @@ static void sleep_ms(int ms)
 	nanosleep(&ts, NULL);
 }
 
-static int uhid_create(int *fd_out)
+static void uhid_destroy(int fd)
+{
+	struct uhid_event ev = { .type = UHID_DESTROY };
+
+	write(fd, &ev, sizeof(ev));
+	close(fd);
+}
+
+static int uhid_create(int *fd_out, const char *name,
+		       const unsigned char *desc, unsigned int desc_len,
+		       unsigned int vendor, unsigned int product)
 {
 	struct uhid_event ev = {};
 	int fd = open("/dev/uhid", O_RDWR | O_CLOEXEC);
@@ -79,13 +104,13 @@ static int uhid_create(int *fd_out)
 	}
 
 	ev.type = UHID_CREATE2;
-	strcpy((char *)ev.u.create2.name, DEVICE_NAME);
+	strncpy((char *)ev.u.create2.name, name, sizeof(ev.u.create2.name) - 1);
 	ev.u.create2.bus = BUS_USB;
-	ev.u.create2.vendor = VENDOR_ID;
-	ev.u.create2.product = PRODUCT_ID;
+	ev.u.create2.vendor = vendor;
+	ev.u.create2.product = product;
 	ev.u.create2.version = 1;
-	ev.u.create2.rd_size = sizeof(mouse_desc);
-	memcpy(ev.u.create2.rd_data, mouse_desc, sizeof(mouse_desc));
+	ev.u.create2.rd_size = desc_len;
+	memcpy(ev.u.create2.rd_data, desc, desc_len);
 
 	if (write(fd, &ev, sizeof(ev)) < 0) {
 		perror("UHID_CREATE2");
@@ -96,9 +121,9 @@ static int uhid_create(int *fd_out)
 	return 0;
 }
 
-// HID system id = the number after the last dot of e.g. 0003:1209:0001.0007
+// HID system id = the hex number after the last dot of e.g. 0003:1209:0001.0007
 // Registration after UHID_CREATE2 is asynchronous, so retry briefly.
-static int find_hid_id(void)
+static int find_hid_id(unsigned int vendor_id, unsigned int product_id)
 {
 	int attempt;
 
@@ -114,10 +139,9 @@ static int find_hid_id(void)
 			unsigned int bus, vendor, product;
 			int id;
 
-			// the HID system id is the hex suffix: .000D is 13
 			if (sscanf(de->d_name, "%x:%x:%x.%x", &bus, &vendor, &product, &id) != 4)
 				continue;
-			if (vendor == VENDOR_ID && product == PRODUCT_ID) {
+			if (vendor == vendor_id && product == product_id) {
 				closedir(dir);
 				return id;
 			}
@@ -129,7 +153,7 @@ static int find_hid_id(void)
 }
 
 // The input node appears a moment after the HID device; retry briefly.
-static int find_event_fd(void)
+static int find_event_fd(const char *name_wanted)
 {
 	char path[64], name[256];
 	int attempt, n;
@@ -144,7 +168,7 @@ static int find_event_fd(void)
 				continue;
 			memset(name, 0, sizeof(name));
 			if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0 &&
-			    strcmp(name, DEVICE_NAME) == 0)
+			    strcmp(name, name_wanted) == 0)
 				return fd;
 			close(fd);
 		}
@@ -153,17 +177,22 @@ static int find_event_fd(void)
 	return -1;
 }
 
-static int send_report(int fd, int buttons, int dx)
+static int send_raw_report(int fd, const unsigned char *data, unsigned int len)
 {
 	struct uhid_event ev = {};
 
 	ev.type = UHID_INPUT2;
-	ev.u.input2.size = 3;
-	ev.u.input2.data[0] = (unsigned char)buttons;
-	ev.u.input2.data[1] = (unsigned char)dx;	// X
-	ev.u.input2.data[2] = 0;			// Y
+	ev.u.input2.size = len;
+	memcpy(ev.u.input2.data, data, len);
 
 	return write(fd, &ev, sizeof(ev)) < 0 ? -1 : 0;
+}
+
+static int send_report(int fd, int buttons, int dx)
+{
+	unsigned char data[3] = { (unsigned char)buttons, (unsigned char)dx, 0 };
+
+	return send_raw_report(fd, data, sizeof(data));
 }
 
 static __u64 read_count(struct observe_bpf *skel)
@@ -184,28 +213,60 @@ static void drain_events(int fd)
 		;
 }
 
+// Collects the events of the next evdev report (up to SYN). Returns the
+// number collected, or -1 on timeout.
+static int read_report(int fd, struct input_event *out, int max, int timeout_ms)
+{
+	struct pollfd pfd = { .fd = fd, .events = POLLIN };
+	int n = 0;
+
+	while (poll(&pfd, 1, timeout_ms) > 0) {
+		struct input_event iev;
+
+		while (read(fd, &iev, sizeof(iev)) == sizeof(iev)) {
+			if (iev.type == EV_SYN)
+				return n;
+			if (n < max)
+				out[n++] = iev;
+		}
+	}
+	return -1;
+}
+
 // Reads one evdev report: REL_X movement and BTN_LEFT state, up to SYN.
 static int read_move(int fd, int *x, int *button, int timeout_ms)
 {
-	struct pollfd pfd = { .fd = fd, .events = POLLIN };
-	struct input_event iev;
-	int got_syn = 0;
+	struct input_event ev[16];
+	int n, i;
 
 	*x = 0;
 	*button = 0;
-	while (!got_syn && poll(&pfd, 1, timeout_ms) > 0) {
-		while (read(fd, &iev, sizeof(iev)) == sizeof(iev)) {
-			if (iev.type == EV_REL && iev.code == REL_X)
-				*x = iev.value;
-			else if (iev.type == EV_KEY && iev.code == BTN_LEFT)
-				*button = iev.value;
-			else if (iev.type == EV_SYN) {
-				got_syn = 1;
-				break;
-			}
-		}
+	n = read_report(fd, ev, 16, timeout_ms);
+	if (n < 0)
+		return -1;
+	for (i = 0; i < n; i++) {
+		if (ev[i].type == EV_REL && ev[i].code == REL_X)
+			*x = ev[i].value;
+		else if (ev[i].type == EV_KEY && ev[i].code == BTN_LEFT)
+			*button = ev[i].value;
 	}
-	return got_syn ? 0 : -1;
+	return 0;
+}
+
+// Reads one evdev report and returns the value of one absolute axis.
+static int read_axis(int fd, unsigned short code, int *value, int timeout_ms)
+{
+	struct input_event ev[16];
+	int n, i;
+
+	*value = 0;
+	n = read_report(fd, ev, 16, timeout_ms);
+	if (n < 0)
+		return -1;
+	for (i = 0; i < n; i++)
+		if (ev[i].type == EV_ABS && ev[i].code == code)
+			*value = ev[i].value;
+	return 0;
 }
 
 // Waits for the next REL_X report; same reader, outputs ignored.
@@ -214,6 +275,52 @@ static int wait_rel_x(int fd, int timeout_ms)
 	int x, button;
 
 	return read_move(fd, &x, &button, timeout_ms);
+}
+
+// Opens, loads and attaches one transform instance bound to hid_id.
+// Returns the link (and the skeleton via skel_out), or NULL.
+static struct bpf_link *transform_attach(struct mouse_transform_bpf **skel_out,
+					int hid_id,
+					const struct takt_report_cfg *cfg)
+{
+	struct mouse_transform_bpf *skel;
+	struct bpf_link *link;
+	int *hid_id_field;
+	size_t sz = 0;
+	__u32 key = 0;
+
+	skel = mouse_transform_bpf__open();
+	if (!skel) {
+		fprintf(stderr, "transform: open failed\n");
+		return NULL;
+	}
+	// hid_id is the first member of struct hid_bpf_ops (asserted in the BPF
+	// source), so it sits at offset 0 of the struct_ops initial value.
+	hid_id_field = bpf_map__initial_value(skel->maps.hid_ops, &sz);
+	if (!hid_id_field || sz < sizeof(int)) {
+		fprintf(stderr, "transform: cannot access struct_ops initial value\n");
+		goto err;
+	}
+	*hid_id_field = hid_id;
+	if (mouse_transform_bpf__load(skel)) {
+		fprintf(stderr, "transform: load failed\n");
+		goto err;
+	}
+	if (bpf_map_update_elem(bpf_map__fd(skel->maps.report_cfg), &key, cfg,
+			       BPF_ANY)) {
+		perror("transform: config update");
+		goto err;
+	}
+	link = bpf_map__attach_struct_ops(skel->maps.hid_ops);
+	if (!link) {
+		perror("transform: attach");
+		goto err;
+	}
+	*skel_out = skel;
+	return link;
+err:
+	mouse_transform_bpf__destroy(skel);
+	return NULL;
 }
 
 // Phase 3: attach the transform, verify scale / invert / clamp / bit
@@ -232,36 +339,14 @@ static int run_transform(int uhid_fd, int event_fd, int hid_id)
 		       .is_signed = 1, .relative = 1 },
 	};
 	struct mouse_transform_bpf *skel = NULL;
-	struct bpf_link *link = NULL;
-	int *hid_id_field, fd, x, button, err = -1;
-	size_t sz = 0;
+	struct bpf_link *link;
+	int fd, x, button, err = -1;
 	__u32 key = 0;
 
-	skel = mouse_transform_bpf__open();
-	if (!skel) {
-		fprintf(stderr, "transform: open failed\n");
+	link = transform_attach(&skel, hid_id, &cfg);
+	if (!link)
 		return -1;
-	}
-	hid_id_field = bpf_map__initial_value(skel->maps.hid_ops, &sz);
-	if (!hid_id_field || sz < sizeof(int)) {
-		fprintf(stderr, "transform: cannot access struct_ops initial value\n");
-		goto out;
-	}
-	*hid_id_field = hid_id;
-	if (mouse_transform_bpf__load(skel)) {
-		fprintf(stderr, "transform: load failed\n");
-		goto out;
-	}
 	fd = bpf_map__fd(skel->maps.report_cfg);
-	if (bpf_map_update_elem(fd, &key, &cfg, BPF_ANY)) {
-		perror("transform: config update");
-		goto out;
-	}
-	link = bpf_map__attach_struct_ops(skel->maps.hid_ops);
-	if (!link) {
-		perror("transform: attach");
-		goto out;
-	}
 
 	// scale: 10 * 2 = 20
 	drain_events(event_fd);
@@ -342,6 +427,156 @@ out:
 	return err;
 }
 
+// Phase 4: the same BPF logic driven by a gamepad descriptor - absolute
+// unsigned axes with a dead zone around the logical midpoint.
+static int run_gamepad_transform(void)
+{
+	struct takt_report_cfg cfg = {
+		.supported = 1,
+		.payload_size = 6,
+		.x = { .bit_offset = 0, .bit_size = 8, .logical_min = 0,
+		       .logical_max = 255, .scale_num = 1, .scale_den = 1,
+		       .dead_zone = 20 },
+		.y = { .bit_offset = 8, .bit_size = 8, .logical_min = 0,
+		       .logical_max = 255, .scale_num = 1, .scale_den = 1 },
+	};
+	struct mouse_transform_bpf *skel = NULL;
+	struct bpf_link *link = NULL;
+	unsigned char report[6] = { 0 };
+	int uhid_fd = -1, event_fd = -1, hid_id, v, err = -1;
+
+	if (uhid_create(&uhid_fd, GAMEPAD_NAME, gamepad_desc,
+			sizeof(gamepad_desc), VENDOR_ID, GAMEPAD_PRODUCT))
+		goto out;
+	hid_id = find_hid_id(VENDOR_ID, GAMEPAD_PRODUCT);
+	if (hid_id < 0) {
+		fprintf(stderr, "gamepad: device never showed up\n");
+		goto out;
+	}
+	event_fd = find_event_fd(GAMEPAD_NAME);
+	if (event_fd < 0) {
+		fprintf(stderr, "gamepad: no evdev node\n");
+		goto out;
+	}
+	link = transform_attach(&skel, hid_id, &cfg);
+	if (!link)
+		goto out;
+
+	// inside the dead zone -> centre (127 for 0..255)
+	report[0] = 130;
+	drain_events(event_fd);
+	send_raw_report(uhid_fd, report, sizeof(report));
+	if (read_axis(event_fd, ABS_X, &v, 500) || v != 127) {
+		fprintf(stderr, "gamepad: dead zone expected 127, got %d\n", v);
+		goto out;
+	}
+
+	// outside: rescaled, 149 -> 127 + (22-20)*128/108 = 129
+	report[0] = 149;
+	drain_events(event_fd);
+	send_raw_report(uhid_fd, report, sizeof(report));
+	if (read_axis(event_fd, ABS_X, &v, 500) || v != 129) {
+		fprintf(stderr, "gamepad: rescale expected 129, got %d\n", v);
+		goto out;
+	}
+
+	printf("gamepad: absolute dead zone and rescale verified\n");
+	err = 0;
+out:
+	if (link)
+		bpf_link__destroy(link);
+	if (skel)
+		mouse_transform_bpf__destroy(skel);
+	if (event_fd >= 0)
+		close(event_fd);
+	if (uhid_fd >= 0)
+		uhid_destroy(uhid_fd);
+	return err;
+}
+
+// Phase 4: two devices, two transform instances, different configs - each
+// device must see only its own.
+static int run_isolation(void)
+{
+	struct takt_report_cfg mouse_cfg = {
+		.supported = 1,
+		.payload_size = 3,
+		.x = { .bit_offset = 8, .bit_size = 8, .logical_min = -127,
+		       .logical_max = 127, .scale_num = 2, .scale_den = 1,
+		       .is_signed = 1, .relative = 1 },
+	};
+	struct takt_report_cfg pad_cfg = {
+		.supported = 1,
+		.payload_size = 6,
+		.x = { .bit_offset = 0, .bit_size = 8, .logical_min = 0,
+		       .logical_max = 255, .scale_num = 3, .scale_den = 1 },
+	};
+	struct mouse_transform_bpf *mouse_skel = NULL, *pad_skel = NULL;
+	struct bpf_link *mouse_link = NULL, *pad_link = NULL;
+	unsigned char pad_report[6] = { 10 };
+	int mouse_fd = -1, pad_fd = -1, mouse_ev = -1, pad_ev = -1;
+	int mouse_id, pad_id, x, button, v, err = -1;
+
+	if (uhid_create(&mouse_fd, "Takt isolation mouse", mouse_desc,
+			sizeof(mouse_desc), VENDOR_ID, 0x0010))
+		goto out;
+	if (uhid_create(&pad_fd, "Takt isolation pad", gamepad_desc,
+			sizeof(gamepad_desc), VENDOR_ID, 0x0011))
+		goto out;
+	mouse_id = find_hid_id(VENDOR_ID, 0x0010);
+	pad_id = find_hid_id(VENDOR_ID, 0x0011);
+	if (mouse_id < 0 || pad_id < 0) {
+		fprintf(stderr, "isolation: device never showed up\n");
+		goto out;
+	}
+	mouse_ev = find_event_fd("Takt isolation mouse");
+	pad_ev = find_event_fd("Takt isolation pad");
+	if (mouse_ev < 0 || pad_ev < 0) {
+		fprintf(stderr, "isolation: no evdev node\n");
+		goto out;
+	}
+
+	mouse_link = transform_attach(&mouse_skel, mouse_id, &mouse_cfg);
+	pad_link = transform_attach(&pad_skel, pad_id, &pad_cfg);
+	if (!mouse_link || !pad_link)
+		goto out;
+
+	// mouse x2, pad x3 - swapped configs would show 30 and 20 instead
+	drain_events(mouse_ev);
+	send_report(mouse_fd, 0, 10);
+	if (read_move(mouse_ev, &x, &button, 500) || x != 20) {
+		fprintf(stderr, "isolation: mouse expected 20, got %d\n", x);
+		goto out;
+	}
+	drain_events(pad_ev);
+	send_raw_report(pad_fd, pad_report, sizeof(pad_report));
+	if (read_axis(pad_ev, ABS_X, &v, 500) || v != 30) {
+		fprintf(stderr, "isolation: pad expected 30, got %d\n", v);
+		goto out;
+	}
+
+	printf("isolation: each device sees only its own config\n");
+	err = 0;
+out:
+	if (mouse_link)
+		bpf_link__destroy(mouse_link);
+	if (pad_link)
+		bpf_link__destroy(pad_link);
+	if (mouse_skel)
+		mouse_transform_bpf__destroy(mouse_skel);
+	if (pad_skel)
+		mouse_transform_bpf__destroy(pad_skel);
+	if (mouse_ev >= 0)
+		close(mouse_ev);
+	if (pad_ev >= 0)
+		close(pad_ev);
+	if (mouse_fd >= 0)
+		uhid_destroy(mouse_fd);
+	if (pad_fd >= 0)
+		uhid_destroy(pad_fd);
+	return err;
+}
+
 int main(void)
 {
 	struct rlimit rl = { RLIM_INFINITY, RLIM_INFINITY };
@@ -354,11 +589,12 @@ int main(void)
 
 	setrlimit(RLIMIT_MEMLOCK, &rl);
 
-	if (uhid_create(&uhid_fd))
+	if (uhid_create(&uhid_fd, DEVICE_NAME, mouse_desc, sizeof(mouse_desc),
+			VENDOR_ID, PRODUCT_ID))
 		goto out;
 	printf("virtual mouse created\n");
 
-	hid_id = find_hid_id();
+	hid_id = find_hid_id(VENDOR_ID, PRODUCT_ID);
 	if (hid_id < 0) {
 		fprintf(stderr, "virtual device never showed up in /sys/bus/hid/devices\n");
 		goto out;
@@ -368,7 +604,7 @@ int main(void)
 
 	// The evdev node only exists once hid-input has bound; attaching BPF to a
 	// device that isn't fully up races the driver bind.
-	event_fd = find_event_fd();
+	event_fd = find_event_fd(DEVICE_NAME);
 	if (event_fd < 0) {
 		fprintf(stderr, "no evdev node for the virtual mouse\n");
 		goto out;
@@ -425,6 +661,16 @@ int main(void)
 		goto out;
 	}
 
+	if (run_gamepad_transform()) {
+		err = 1;
+		goto out;
+	}
+
+	if (run_isolation()) {
+		err = 1;
+		goto out;
+	}
+
 	if (attached == 0 || detached != attached) {
 		fprintf(stderr, "FAIL: counter did not move while attached, or moved after detach\n");
 		goto out;
@@ -439,11 +685,7 @@ out:
 		observe_bpf__destroy(skel);
 	if (event_fd >= 0)
 		close(event_fd);
-	if (uhid_fd >= 0) {
-		struct uhid_event ev = { .type = UHID_DESTROY };
-
-		write(uhid_fd, &ev, sizeof(ev));
-		close(uhid_fd);
-	}
+	if (uhid_fd >= 0)
+		uhid_destroy(uhid_fd);
 	return err;
 }
