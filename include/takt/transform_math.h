@@ -107,7 +107,40 @@ static inline long long takt_signed_div(long long v, unsigned int den)
 	return v < 0 ? -q : q;
 }
 
-// Full per-field transform: extract -> scale -> invert -> clamp -> store.
+// Removes a dead zone around the axis centre and rescales the rest, so the
+// axis still reaches full range outside it. dead_zone <= 0 disables the step.
+// Centre is 0 for relative axes, the logical midpoint for absolute ones.
+static inline long long takt_field_dead_zone(long long v,
+					     const struct takt_field_cfg *f)
+{
+	long long center, half, d, span;
+	unsigned long long ud, uhalf, uspan;
+
+	if (f->dead_zone <= 0)
+		return v;
+	center = f->relative ? 0 :
+		 ((long long)f->logical_min + f->logical_max) / 2;
+	half = f->logical_max - center;
+	if (half <= 0)
+		return v;
+	d = v - center;
+	if (d < 0)
+		d = -d;
+	if (d <= f->dead_zone)
+		return center;
+	span = half - f->dead_zone;
+	if (span <= 0)
+		return v > center ? f->logical_max : f->logical_min;
+	// all terms are positive here: unsigned division keeps BPF happy
+	ud = (unsigned long long)(d - f->dead_zone);
+	uhalf = (unsigned long long)half;
+	uspan = (unsigned long long)span;
+	return v > center ? center + (long long)(ud * uhalf / uspan)
+			  : center - (long long)(ud * uhalf / uspan);
+}
+
+// Full per-field transform:
+// extract -> scale -> invert -> dead zone -> clamp -> store.
 static inline void takt_apply_field(unsigned char *data, unsigned int size,
 				    const struct takt_field_cfg *f)
 {
@@ -121,6 +154,7 @@ static inline void takt_apply_field(unsigned char *data, unsigned int size,
 	v = takt_signed_div(v * f->scale_num, f->scale_den);
 	if (f->invert)
 		v = -v;
+	v = takt_field_dead_zone(v, f);
 	v = takt_field_clamp(v, f);
 	takt_field_store(data, size, f, (unsigned int)v);
 }
