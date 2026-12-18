@@ -32,6 +32,7 @@ struct takt_report {
 	unsigned int payload_bits;	// total size of the report payload
 	struct takt_field *fields;
 	size_t field_count;
+	size_t fields_capacity;	// internal growth bookkeeping, not part of the IR
 };
 
 struct takt_descriptor {
