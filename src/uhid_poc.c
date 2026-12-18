@@ -24,6 +24,7 @@
 #include <bpf/libbpf.h>
 
 #include "takt/bpf_config.h"
+#include "takt/transform.h"
 #include "observe.skel.h"
 #include "mouse_transform.skel.h"
 
@@ -277,52 +278,6 @@ static int wait_rel_x(int fd, int timeout_ms)
 	return read_move(fd, &x, &button, timeout_ms);
 }
 
-// Opens, loads and attaches one transform instance bound to hid_id.
-// Returns the link (and the skeleton via skel_out), or NULL.
-static struct bpf_link *transform_attach(struct mouse_transform_bpf **skel_out,
-					int hid_id,
-					const struct takt_report_cfg *cfg)
-{
-	struct mouse_transform_bpf *skel;
-	struct bpf_link *link;
-	int *hid_id_field;
-	size_t sz = 0;
-	__u32 key = 0;
-
-	skel = mouse_transform_bpf__open();
-	if (!skel) {
-		fprintf(stderr, "transform: open failed\n");
-		return NULL;
-	}
-	// hid_id is the first member of struct hid_bpf_ops (asserted in the BPF
-	// source), so it sits at offset 0 of the struct_ops initial value.
-	hid_id_field = bpf_map__initial_value(skel->maps.hid_ops, &sz);
-	if (!hid_id_field || sz < sizeof(int)) {
-		fprintf(stderr, "transform: cannot access struct_ops initial value\n");
-		goto err;
-	}
-	*hid_id_field = hid_id;
-	if (mouse_transform_bpf__load(skel)) {
-		fprintf(stderr, "transform: load failed\n");
-		goto err;
-	}
-	if (bpf_map_update_elem(bpf_map__fd(skel->maps.report_cfg), &key, cfg,
-			       BPF_ANY)) {
-		perror("transform: config update");
-		goto err;
-	}
-	link = bpf_map__attach_struct_ops(skel->maps.hid_ops);
-	if (!link) {
-		perror("transform: attach");
-		goto err;
-	}
-	*skel_out = skel;
-	return link;
-err:
-	mouse_transform_bpf__destroy(skel);
-	return NULL;
-}
-
 // Phase 3: attach the transform, verify scale / invert / clamp / bit
 // preservation and live config updates, then detach and verify the original
 // behaviour is restored.
@@ -343,7 +298,7 @@ static int run_transform(int uhid_fd, int event_fd, int hid_id)
 	int fd, x, button, err = -1;
 	__u32 key = 0;
 
-	link = transform_attach(&skel, hid_id, &cfg);
+	link = takt_transform_attach(&skel, hid_id, &cfg);
 	if (!link)
 		return -1;
 	fd = bpf_map__fd(skel->maps.report_cfg);
@@ -458,7 +413,7 @@ static int run_gamepad_transform(void)
 		fprintf(stderr, "gamepad: no evdev node\n");
 		goto out;
 	}
-	link = transform_attach(&skel, hid_id, &cfg);
+	link = takt_transform_attach(&skel, hid_id, &cfg);
 	if (!link)
 		goto out;
 
@@ -536,8 +491,8 @@ static int run_isolation(void)
 		goto out;
 	}
 
-	mouse_link = transform_attach(&mouse_skel, mouse_id, &mouse_cfg);
-	pad_link = transform_attach(&pad_skel, pad_id, &pad_cfg);
+	mouse_link = takt_transform_attach(&mouse_skel, mouse_id, &mouse_cfg);
+	pad_link = takt_transform_attach(&pad_skel, pad_id, &pad_cfg);
 	if (!mouse_link || !pad_link)
 		goto out;
 
@@ -577,7 +532,7 @@ out:
 	return err;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
 	struct rlimit rl = { RLIM_INFINITY, RLIM_INFINITY };
 	struct observe_bpf *skel = NULL;
@@ -586,6 +541,20 @@ int main(void)
 	__u64 attached, detached;
 	size_t sz = 0;
 	int *hid_id_field, hid_id, err = 1;
+
+	// Test helper: create the virtual mouse, print its hid_id, stay alive.
+	if (argc == 2 && strcmp(argv[1], "hold") == 0) {
+		int fd;
+
+		if (uhid_create(&fd, DEVICE_NAME, mouse_desc, sizeof(mouse_desc),
+				VENDOR_ID, PRODUCT_ID))
+			return 1;
+		printf("%d\n", find_hid_id(VENDOR_ID, PRODUCT_ID));
+		fflush(stdout);
+		pause();	// until killed
+		uhid_destroy(fd);
+		return 0;
+	}
 
 	setrlimit(RLIMIT_MEMLOCK, &rl);
 
