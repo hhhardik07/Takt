@@ -226,10 +226,10 @@ static int run_transform(int uhid_fd, int event_fd, int hid_id)
 		.payload_size = 3,
 		.x = { .bit_offset = 8, .bit_size = 8, .logical_min = -127,
 		       .logical_max = 127, .scale_num = 2, .scale_den = 1,
-		       .is_signed = 1, .invert = 0 },
+		       .is_signed = 1, .relative = 1 },
 		.y = { .bit_offset = 16, .bit_size = 8, .logical_min = -127,
 		       .logical_max = 127, .scale_num = 2, .scale_den = 1,
-		       .is_signed = 1, .invert = 0 },
+		       .is_signed = 1, .relative = 1 },
 	};
 	struct mouse_transform_bpf *skel = NULL;
 	struct bpf_link *link = NULL;
@@ -304,6 +304,24 @@ static int run_transform(int uhid_fd, int event_fd, int hid_id)
 		goto out;
 	}
 
+	// dead zone: scale 1, dz 5 - small movement suppressed, big one rescaled
+	cfg.x.scale_num = 1;
+	cfg.x.dead_zone = 5;
+	bpf_map_update_elem(fd, &key, &cfg, BPF_ANY);
+	drain_events(event_fd);
+	send_report(uhid_fd, 0, 3);
+	if (read_move(event_fd, &x, &button, 500) || x != 0) {
+		fprintf(stderr, "transform: dead zone expected 0, got %d\n", x);
+		goto out;
+	}
+	drain_events(event_fd);
+	send_report(uhid_fd, 0, 10);
+	if (read_move(event_fd, &x, &button, 500) || x != 5) {
+		fprintf(stderr, "transform: dead zone rescale expected 5, got %d\n", x);
+		goto out;
+	}
+	cfg.x.dead_zone = 0;
+
 	// detach: original behaviour restored
 	bpf_link__destroy(link);
 	link = NULL;
@@ -314,7 +332,7 @@ static int run_transform(int uhid_fd, int event_fd, int hid_id)
 		goto out;
 	}
 
-	printf("transform: scale, invert, clamp, bit preservation, live config, detach - verified\n");
+	printf("transform: scale, invert, clamp, dead zone, bit preservation, live config, detach - verified\n");
 	err = 0;
 out:
 	if (link)
