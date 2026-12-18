@@ -11,6 +11,7 @@ TARGET    := uhid_poc
 TAKT      := takt
 TEST      := tests/test_hid
 DESC_TEST := tests/test_descriptor
+TR_MATH_TEST := tests/test_transform_math
 
 all: $(TAKT) $(TARGET)
 
@@ -23,9 +24,13 @@ $(TEST): tests/test_hid.c src/hid.c include/takt/hid.h
 $(DESC_TEST): tests/test_descriptor.c src/descriptor.c include/takt/descriptor.h
 	$(CC) -g -O2 -Iinclude -o $@ tests/test_descriptor.c src/descriptor.c
 
-test: $(TEST) $(DESC_TEST)
+$(TR_MATH_TEST): tests/test_transform_math.c include/takt/transform_math.h include/takt/bpf_config.h
+	$(CC) -g -O2 -Iinclude -o $@ tests/test_transform_math.c
+
+test: $(TEST) $(DESC_TEST) $(TR_MATH_TEST)
 	./$(TEST)
 	./$(DESC_TEST)
+	./$(TR_MATH_TEST)
 
 $(VMLINUX_H):
 	bpftool btf dump file /sys/kernel/btf/vmlinux format c > $@
@@ -40,6 +45,6 @@ $(TARGET): src/uhid_poc.c $(SKELS) include/takt/bpf_config.h
 	$(CC) -g -O2 -I. -Iinclude -o $@ $< -lbpf -lelf -lz
 
 clean:
-	rm -f $(VMLINUX_H) $(BPF_OBJS) $(SKELS) $(TARGET) $(TAKT) $(TEST) $(DESC_TEST)
+	rm -f $(VMLINUX_H) $(BPF_OBJS) $(SKELS) $(TARGET) $(TAKT) $(TEST) $(DESC_TEST) $(TR_MATH_TEST)
 
 .PHONY: all clean test
