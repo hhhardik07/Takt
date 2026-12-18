@@ -138,6 +138,38 @@ static void test_apply_field(void)
 	CHECK(data[1] == 10);
 }
 
+static void test_dead_zone(void)
+{
+	struct takt_field_cfg f;
+
+	// relative axis: centre 0, dead zone 5, rescaled outside
+	f = field(0, 8, -127, 127, 1, 1, 1);
+	f.relative = 1;
+	f.dead_zone = 5;
+	CHECK(takt_field_dead_zone(3, &f) == 0);
+	CHECK(takt_field_dead_zone(-3, &f) == 0);
+	CHECK(takt_field_dead_zone(5, &f) == 0);
+	CHECK(takt_field_dead_zone(10, &f) == 5);	// (10-5)*127/122
+	CHECK(takt_field_dead_zone(-10, &f) == -5);
+	CHECK(takt_field_dead_zone(127, &f) == 127);	// full deflection kept
+
+	// absolute axis: centre is the logical midpoint
+	f = field(0, 8, 0, 255, 1, 1, 0);
+	f.relative = 0;
+	f.dead_zone = 10;
+	CHECK(takt_field_dead_zone(127, &f) == 127);	// centre
+	CHECK(takt_field_dead_zone(130, &f) == 127);	// inside zone
+	CHECK(takt_field_dead_zone(149, &f) == 140);	// 127 + 12*128/118
+
+	// a dead zone wider than the half range pins to the centre
+	f.dead_zone = 200;
+	CHECK(takt_field_dead_zone(200, &f) == 127);
+
+	// disabled by default
+	f.dead_zone = 0;
+	CHECK(takt_field_dead_zone(3, &f) == 3);
+}
+
 int main(void)
 {
 	test_extract();
@@ -147,6 +179,7 @@ int main(void)
 	test_store_preserves_neighbors();
 	test_round_trip();
 	test_apply_field();
+	test_dead_zone();
 
 	if (failures) {
 		fprintf(stderr, "%d check(s) failed\n", failures);
