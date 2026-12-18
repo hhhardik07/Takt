@@ -32,6 +32,15 @@ test: $(TEST) $(DESC_TEST) $(TR_MATH_TEST)
 	./$(DESC_TEST)
 	./$(TR_MATH_TEST)
 
+# Sanitizer run of every suite - catches memory bugs the plain build hides.
+ASAN_FLAGS := -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
+ASAN_OUT   := $${TMPDIR:-/tmp}
+
+test-asan:
+	$(CC) $(ASAN_FLAGS) -Iinclude -o $(ASAN_OUT)/takt_asan_hid tests/test_hid.c src/hid.c && $(ASAN_OUT)/takt_asan_hid
+	$(CC) $(ASAN_FLAGS) -Iinclude -o $(ASAN_OUT)/takt_asan_desc tests/test_descriptor.c src/descriptor.c && $(ASAN_OUT)/takt_asan_desc
+	$(CC) $(ASAN_FLAGS) -Iinclude -o $(ASAN_OUT)/takt_asan_math tests/test_transform_math.c && $(ASAN_OUT)/takt_asan_math
+
 $(VMLINUX_H):
 	bpftool btf dump file /sys/kernel/btf/vmlinux format c > $@
 
@@ -47,4 +56,4 @@ $(TARGET): src/uhid_poc.c $(SKELS) include/takt/bpf_config.h
 clean:
 	rm -f $(VMLINUX_H) $(BPF_OBJS) $(SKELS) $(TARGET) $(TAKT) $(TEST) $(DESC_TEST) $(TR_MATH_TEST)
 
-.PHONY: all clean test
+.PHONY: all clean test test-asan
