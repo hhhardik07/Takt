@@ -9,6 +9,7 @@ vmlinux.h
 /takt
 /tests/test_hid
 /tests/test_descriptor
+/tests/test_transform_math
 
 # Graphify output
 graphify-out/
