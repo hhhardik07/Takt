@@ -44,7 +44,8 @@ static const char *report_type_name(enum takt_report_type t)
 }
 
 // Descriptor diagnostics: parse the raw bytes into IR and print a summary.
-static void print_descriptor_ir(const unsigned char *desc, int len)
+// Returns nonzero when the descriptor is rejected.
+static int print_descriptor_ir(const unsigned char *desc, int len)
 {
 	struct takt_descriptor d;
 	size_t i, j;
@@ -53,7 +54,7 @@ static void print_descriptor_ir(const unsigned char *desc, int len)
 	err = takt_descriptor_parse(desc, len, &d);
 	if (err) {
 		fprintf(stderr, "parsed IR: rejected (%s)\n", strerror(-err));
-		return;
+		return 1;
 	}
 	printf("class:   %s\n", d.device_class);
 	for (i = 0; i < d.report_count; i++) {
@@ -73,13 +74,14 @@ static void print_descriptor_ir(const unsigned char *desc, int len)
 		}
 	}
 	takt_descriptor_free(&d);
+	return 0;
 }
 
 static int cmd_inspect(int id)
 {
 	struct hid_interface h;
 	unsigned char *desc;
-	int len, i;
+	int len, i, err;
 
 	if (hid_find(HID_SYSFS, id, &h)) {
 		fprintf(stderr, "no HID interface with id %d\n", id);
@@ -103,9 +105,9 @@ static int cmd_inspect(int id)
 		printf("%02x%s", desc[i], (i + 1) % 16 == 0 ? "\n" : " ");
 	if (len % 16)
 		printf("\n");
-	print_descriptor_ir(desc, len);
+	err = print_descriptor_ir(desc, len);
 	free(desc);
-	return 0;
+	return err;
 }
 
 // Prints HID add/remove events until interrupted (Ctrl-C).
@@ -174,8 +176,16 @@ static void usage(void)
 
 int main(int argc, char **argv)
 {
-	if (argc == 3 && strcmp(argv[1], "inspect") == 0)
-		return cmd_inspect(atoi(argv[2]));
+	if (argc == 3 && strcmp(argv[1], "inspect") == 0) {
+		char *end;
+		long id = strtol(argv[2], &end, 10);
+
+		if (*end || end == argv[2]) {
+			fprintf(stderr, "invalid HID id: %s\n", argv[2]);
+			return 1;
+		}
+		return cmd_inspect((int)id);
+	}
 	if (argc == 2 && strcmp(argv[1], "devices") == 0)
 		return cmd_devices();
 	if (argc == 2 && strcmp(argv[1], "monitor") == 0)
