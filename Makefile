@@ -15,8 +15,10 @@ TR_MATH_TEST := tests/test_transform_math
 
 all: $(TAKT) $(TARGET)
 
-$(TAKT): src/cli.c src/hid.c src/descriptor.c include/takt/hid.h include/takt/descriptor.h
-	$(CC) -g -O2 -Iinclude -o $@ src/cli.c src/hid.c src/descriptor.c -ludev
+$(TAKT): src/cli.c src/hid.c src/descriptor.c src/daemon.c src/transform.c \
+	 include/takt/hid.h include/takt/descriptor.h include/takt/ipc.h \
+	 include/takt/transform.h include/takt/bpf_config.h $(SKELS)
+	$(CC) -g -O2 -Iinclude -I. -o $@ src/cli.c src/hid.c src/descriptor.c src/daemon.c src/transform.c -ludev -lbpf -lelf -lz
 
 $(TEST): tests/test_hid.c src/hid.c include/takt/hid.h
 	$(CC) -g -O2 -Iinclude -o $@ tests/test_hid.c src/hid.c
@@ -50,8 +52,8 @@ $(VMLINUX_H):
 %.skel.h: %.bpf.o
 	bpftool gen skeleton $< > $@
 
-$(TARGET): src/uhid_poc.c $(SKELS) include/takt/bpf_config.h
-	$(CC) -g -O2 -I. -Iinclude -o $@ $< -lbpf -lelf -lz
+$(TARGET): src/uhid_poc.c src/transform.c $(SKELS) include/takt/bpf_config.h include/takt/transform.h
+	$(CC) -g -O2 -I. -Iinclude -o $@ src/uhid_poc.c src/transform.c -lbpf -lelf -lz
 
 clean:
 	rm -f $(VMLINUX_H) $(BPF_OBJS) $(SKELS) $(TARGET) $(TAKT) $(TEST) $(DESC_TEST) $(TR_MATH_TEST)
