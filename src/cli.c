@@ -5,9 +5,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 #include "takt/descriptor.h"
 #include "takt/hid.h"
+#include "takt/ipc.h"
 
 #define HID_SYSFS "/sys/bus/hid/devices"
 
@@ -166,21 +170,105 @@ static int cmd_monitor(void)
 	return 0;
 }
 
+// Implemented in src/daemon.c.
+extern int cmd_daemon(int argc, char **argv);
+
+static const char *socket_path_arg(int argc, char **argv)
+{
+	const char *path = getenv("TAKT_SOCKET");
+	int i;
+
+	for (i = 2; i + 1 < argc; i++)
+		if (strcmp(argv[i], "--socket") == 0)
+			path = argv[i + 1];
+	return path ? path : TAKT_SOCKET_DEFAULT;
+}
+
+// Parses a decimal HID id; returns -1 on garbage.
+static long parse_id_arg(const char *s)
+{
+	char *end;
+	long v = strtol(s, &end, 10);
+
+	if (*end || end == s || v < 0)
+		return -1;
+	return v;
+}
+
+// Sends one request line to the daemon and prints its reply.
+static int daemon_request(const char *socket_path, const char *request)
+{
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	char reply[TAKT_IPC_MAX_LINE];
+	ssize_t n;
+	int fd;
+
+	if (strlen(socket_path) >= sizeof(addr.sun_path)) {
+		fprintf(stderr, "socket path too long\n");
+		return 1;
+	}
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0) {
+		perror("socket");
+		return 1;
+	}
+	strncpy(addr.sun_path, socket_path, sizeof(addr.sun_path) - 1);
+	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr))) {
+		perror("connect (is the daemon running?)");
+		close(fd);
+		return 1;
+	}
+	if (write(fd, request, strlen(request)) < 0) {
+		perror("write");
+		close(fd);
+		return 1;
+	}
+	n = read(fd, reply, sizeof(reply) - 1);
+	close(fd);
+	if (n <= 0) {
+		fprintf(stderr, "no reply from daemon\n");
+		return 1;
+	}
+	reply[n] = '\0';
+	printf("%s", reply);
+	return strncmp(reply, "OK", 2) == 0 ? 0 : 1;
+}
+
 static void usage(void)
 {
 	fprintf(stderr,
 		"usage: takt devices\n"
 		"       takt inspect <hid_id>\n"
-		"       takt monitor\n");
+		"       takt monitor\n"
+		"       takt daemon [--socket PATH]\n"
+		"       takt attach <hid_id> [--socket PATH]\n"
+		"       takt detach <hid_id> [--socket PATH]\n"
+		"       takt links [--socket PATH]\n");
 }
 
 int main(int argc, char **argv)
 {
-	if (argc == 3 && strcmp(argv[1], "inspect") == 0) {
-		char *end;
-		long id = strtol(argv[2], &end, 10);
+	if (argc >= 2 && strcmp(argv[1], "daemon") == 0)
+		return cmd_daemon(argc, argv);
+	if (argc >= 3 && (strcmp(argv[1], "attach") == 0 ||
+			 strcmp(argv[1], "detach") == 0)) {
+		long id = parse_id_arg(argv[2]);
+		char req[64];
 
-		if (*end || end == argv[2]) {
+		if (id < 0) {
+			fprintf(stderr, "invalid HID id: %s\n", argv[2]);
+			return 1;
+		}
+		snprintf(req, sizeof(req), "%s %ld\n",
+			 argv[1][0] == 'a' ? "ATTACH" : "DETACH", id);
+		return daemon_request(socket_path_arg(argc, argv), req);
+	}
+	if (argc >= 2 && strcmp(argv[1], "links") == 0)
+		return daemon_request(socket_path_arg(argc, argv), "LIST\n");
+	if (argc == 3 && strcmp(argv[1], "inspect") == 0) {
+		long id = parse_id_arg(argv[2]);
+
+		if (id < 0) {
 			fprintf(stderr, "invalid HID id: %s\n", argv[2]);
 			return 1;
 		}
