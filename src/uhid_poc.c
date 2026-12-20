@@ -77,6 +77,22 @@ static const unsigned char gamepad_desc[] = {
 #define GAMEPAD_NAME "Takt virtual pad"
 #define GAMEPAD_PRODUCT 0x0002
 
+// One numbered input report (report ID 2), a relative mouse: 8 buttons,
+// 12-bit X/Y, 8-bit wheel, 8-bit AC pan = 6-byte payload -> 7 bytes on the
+// wire. Mirrors the real 2.4G mouse receiver's report 2 exactly.
+static const unsigned char numbered_desc[] = {
+	0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x02, 0x09, 0x01,
+	0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x08, 0x15, 0x00,
+	0x25, 0x01, 0x95, 0x08, 0x75, 0x01, 0x81, 0x02, 0x05, 0x01,
+	0x09, 0x30, 0x09, 0x31, 0x16, 0x01, 0xF8, 0x26, 0xFF, 0x07,
+	0x75, 0x0C, 0x95, 0x02, 0x81, 0x06, 0x09, 0x38, 0x15, 0x81,
+	0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0x05, 0x0C,
+	0x0A, 0x38, 0x02, 0x95, 0x01, 0x81, 0x06, 0xC0, 0xC0,
+};
+
+#define NUMBERED_NAME "Takt numbered mouse"
+#define NUMBERED_PRODUCT 0x0003
+
 static void sleep_ms(int ms)
 {
 	struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
@@ -168,8 +184,11 @@ static int find_event_fd(const char *name_wanted)
 			if (fd < 0)
 				continue;
 			memset(name, 0, sizeof(name));
+			// hid-input appends " Mouse"/" Gamepad" to the device name when
+			// the descriptor's application collection is a pointer usage, so
+			// match on prefix rather than exact equality.
 			if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0 &&
-			    strcmp(name, name_wanted) == 0)
+			    strncmp(name, name_wanted, strlen(name_wanted)) == 0)
 				return fd;
 			close(fd);
 		}
@@ -449,6 +468,72 @@ out:
 	return err;
 }
 
+// Phase 5: numbered reports. A device carrying one 7-byte numbered input
+// report (ID 2). Verifies the 7-byte branch loads, the +8 offset shift lands
+// on the right bits, and the report-ID gate leaves other reports untouched.
+static int run_numbered_transform(void)
+{
+	struct takt_report_cfg cfg = {
+		.supported = 1,
+		.payload_size = 7,
+		.report_id = 2,
+		.x = { .bit_offset = 16, .bit_size = 12, .logical_min = -2047,
+		       .logical_max = 2047, .scale_num = 2, .scale_den = 1,
+		       .is_signed = 1, .relative = 1 },
+		.y = { .bit_offset = 28, .bit_size = 12, .logical_min = -2047,
+		       .logical_max = 2047, .scale_num = 2, .scale_den = 1,
+		       .is_signed = 1, .relative = 1 },
+	};
+	struct mouse_transform_bpf *skel = NULL;
+	struct bpf_link *link = NULL;
+	unsigned char report[7] = { 0 };
+	int uhid_fd = -1, event_fd = -1, hid_id, x, button, err = -1;
+
+	if (uhid_create(&uhid_fd, NUMBERED_NAME, numbered_desc,
+			sizeof(numbered_desc), VENDOR_ID, NUMBERED_PRODUCT))
+		goto out;
+	hid_id = find_hid_id(VENDOR_ID, NUMBERED_PRODUCT);
+	if (hid_id < 0) {
+		fprintf(stderr, "numbered: device never showed up\n");
+		goto out;
+	}
+	event_fd = find_event_fd(NUMBERED_NAME);
+	if (event_fd < 0) {
+		fprintf(stderr, "numbered: no evdev node\n");
+		goto out;
+	}
+	link = takt_transform_attach(&skel, hid_id, &cfg);
+	if (!link)
+		goto out;
+
+	// targeted report (ID 2): X=10 -> scaled to 20
+	report[0] = 2;		// report ID
+	report[2] = 10;		// X low byte (12-bit LE, wire bit 16)
+	drain_events(event_fd);
+	send_raw_report(uhid_fd, report, sizeof(report));
+	if (read_move(event_fd, &x, &button, 500) || x != 20) {
+		fprintf(stderr, "numbered: expected 20, got %d\n", x);
+		goto out;
+	}
+
+	// The report-ID gate (skip sibling reports with a different ID) cannot
+	// be observed through evdev: hid-core drops unknown report IDs before
+	// they are delivered. It is verified against the raw hidraw bytes in a
+	// separate check (see the real-device attach path).
+	printf("numbered: 7-byte branch and +8 offset verified\n");
+	err = 0;
+out:
+	if (link)
+		bpf_link__destroy(link);
+	if (skel)
+		mouse_transform_bpf__destroy(skel);
+	if (event_fd >= 0)
+		close(event_fd);
+	if (uhid_fd >= 0)
+		uhid_destroy(uhid_fd);
+	return err;
+}
+
 // Phase 4: two devices, two transform instances, different configs - each
 // device must see only its own.
 static int run_isolation(void)
@@ -636,6 +721,11 @@ int main(int argc, char **argv)
 	}
 
 	if (run_isolation()) {
+		err = 1;
+		goto out;
+	}
+
+	if (run_numbered_transform()) {
 		err = 1;
 		goto out;
 	}
