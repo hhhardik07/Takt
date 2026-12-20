@@ -36,6 +36,10 @@ static __always_inline void transform_fields(__u8 *data,
 {
 	__u32 payload = cfg->payload_size;
 
+	// Numbered report: data[0] is the report ID. Only rewrite this report;
+	// sibling reports on the same device must pass through untouched.
+	if (cfg->report_id != 0 && data[0] != cfg->report_id)
+		return;
 	if (payload > size)
 		payload = size;
 	// The map is a trust boundary: userspace validates, the program
@@ -66,7 +70,7 @@ int BPF_PROG(transform_event, struct hid_bpf_ctx *hid_ctx,
 	// hid_bpf_get_data needs a constant size, and a jump table would lose
 	// the per-case constant in the verifier, so each supported report size
 	// gets its own inlined branch.
-	// shortcut: 3- and 6-byte reports; add a branch per size as needed.
+	// shortcut: 3-, 6- and 7-byte reports; add a branch per size as needed.
 	if (hid_ctx->size == 3) {
 		data = hid_bpf_get_data(hid_ctx, 0, 3);
 		if (data)
@@ -75,6 +79,11 @@ int BPF_PROG(transform_event, struct hid_bpf_ctx *hid_ctx,
 		data = hid_bpf_get_data(hid_ctx, 0, 6);
 		if (data)
 			transform_fields(data, cfg, 6);
+	} else if (hid_ctx->size == 7) {
+		// numbered report: 1 report-ID byte + 6-byte payload
+		data = hid_bpf_get_data(hid_ctx, 0, 7);
+		if (data)
+			transform_fields(data, cfg, 7);
 	}
 
 	return hid_ctx->size;
