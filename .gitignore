@@ -14,3 +14,4 @@ vmlinux.h
 # Graphify output
 graphify-out/
 /tests/test_layout
+/tests/test_hw
