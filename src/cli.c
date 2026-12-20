@@ -243,6 +243,7 @@ static void usage(void)
 		"       takt daemon [--socket PATH]\n"
 		"       takt attach <hid_id> [--socket PATH]\n"
 		"       takt detach <hid_id> [--socket PATH]\n"
+		"       takt config <hid_id> <x|y> key=value ... [--socket PATH]\n"
 		"       takt links [--socket PATH]\n");
 }
 
@@ -261,6 +262,22 @@ int main(int argc, char **argv)
 		}
 		snprintf(req, sizeof(req), "%s %ld\n",
 			 argv[1][0] == 'a' ? "ATTACH" : "DETACH", id);
+		return daemon_request(socket_path_arg(argc, argv), req);
+	}
+	if (argc >= 5 && strcmp(argv[1], "config") == 0) {
+		char req[TAKT_IPC_MAX_LINE];
+		size_t off;
+		int i, end = argc;
+
+		for (i = 2; i + 1 < argc; i++)
+			if (strcmp(argv[i], "--socket") == 0) {
+				end = i;
+				break;
+			}
+		off = snprintf(req, sizeof(req), "CONFIG");
+		for (i = 2; i < end && off < sizeof(req); i++)
+			off += snprintf(req + off, sizeof(req) - off, " %s", argv[i]);
+		snprintf(req + off, sizeof(req) - off, "\n");
 		return daemon_request(socket_path_arg(argc, argv), req);
 	}
 	if (argc >= 2 && strcmp(argv[1], "links") == 0)
