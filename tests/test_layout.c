@@ -1,0 +1,105 @@
+// Unit tests for takt_layout_from_descriptor: supported mouse layout is
+// derived, and every unsupported shape is rejected with a reason.
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "takt/descriptor.h"
+#include "takt/layout.h"
+
+static int failures;
+
+#define CHECK(cond)                                                      \
+	do {                                                             \
+		if (!(cond)) {                                           \
+			fprintf(stderr, "%s:%d: CHECK failed: %s\n",     \
+				__FILE__, __LINE__, #cond);              \
+			failures++;                                      \
+		}                                                        \
+	} while (0)
+
+// 3-byte mouse: 3 buttons + 5 padding, then X and Y (8-bit, relative).
+static const unsigned char mouse_desc[] = {
+	0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00,
+	0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01,
+	0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05,
+	0x81, 0x03, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81,
+	0x25, 0x7F, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06, 0xC0, 0xC0,
+};
+
+// Same mouse, but the input report carries Report ID 1.
+static const unsigned char numbered_desc[] = {
+	0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x01, 0x09, 0x01,
+	0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00,
+	0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01,
+	0x75, 0x05, 0x81, 0x03, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31,
+	0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06,
+	0xC0, 0xC0,
+};
+
+// Buttons + X + Y + wheel = 32 bits, a 4-byte report the hook cannot handle.
+static const unsigned char four_byte_desc[] = {
+	0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00,
+	0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01,
+	0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05,
+	0x81, 0x03, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81,
+	0x25, 0x7F, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06, 0x09, 0x38,
+	0x95, 0x01, 0x75, 0x08, 0x81, 0x06, 0xC0, 0xC0,
+};
+
+// Three buttons only: no X or Y anywhere.
+static const unsigned char buttons_desc[] = {
+	0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01,
+	0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05,
+	0x81, 0x03,
+};
+
+static void test_mouse_supported(void)
+{
+	struct takt_descriptor d;
+	struct takt_report_cfg cfg;
+	const char *reason = NULL;
+
+	CHECK(takt_descriptor_parse(mouse_desc, sizeof(mouse_desc), &d) == 0);
+	CHECK(takt_layout_from_descriptor(&d, &cfg, &reason) == 0);
+	CHECK(cfg.supported == 0);	// layout only; CONFIG enables the report
+	CHECK(cfg.payload_size == 3);
+	CHECK(cfg.x.bit_offset == 8 && cfg.x.bit_size == 8);
+	CHECK(cfg.y.bit_offset == 16 && cfg.y.bit_size == 8);
+	CHECK(cfg.x.is_signed && cfg.x.relative);
+	CHECK(cfg.x.logical_min == -127 && cfg.x.logical_max == 127);
+	CHECK(cfg.x.scale_den == 0);	// untouched until CONFIG sets a scale
+	takt_descriptor_free(&d);
+}
+
+static void expect_reject(const unsigned char *desc, size_t len,
+			  const char *want)
+{
+	struct takt_descriptor d;
+	struct takt_report_cfg cfg;
+	const char *reason = NULL;
+
+	CHECK(takt_descriptor_parse(desc, len, &d) == 0);
+	CHECK(takt_layout_from_descriptor(&d, &cfg, &reason) == -ENOTSUP);
+	CHECK(reason && strcmp(reason, want) == 0);
+	CHECK(cfg.supported == 0 && cfg.payload_size == 0);
+	takt_descriptor_free(&d);
+}
+
+int main(void)
+{
+	test_mouse_supported();
+	expect_reject(numbered_desc, sizeof(numbered_desc),
+		      "numbered reports are not supported yet");
+	expect_reject(four_byte_desc, sizeof(four_byte_desc),
+		      "report is not 3 or 6 bytes");
+	expect_reject(buttons_desc, sizeof(buttons_desc),
+		      "no input report with X and Y");
+
+	if (failures) {
+		fprintf(stderr, "%d check(s) failed\n", failures);
+		return 1;
+	}
+	printf("all checks passed\n");
+	return 0;
+}
