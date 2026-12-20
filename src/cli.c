@@ -11,6 +11,7 @@
 
 #include "takt/descriptor.h"
 #include "takt/hid.h"
+#include "takt/hw.h"
 #include "takt/ipc.h"
 
 #define HID_SYSFS "/sys/bus/hid/devices"
@@ -247,10 +248,61 @@ static void usage(void)
 		"       takt links [--socket PATH]\n");
 }
 
+// Prints the hardware capabilities of one device (spec 7.6 registry) and, for
+// the battery setting, reads it live over hidraw. Requires root for hidraw.
+static int cmd_hw(int argc, char **argv)
+{
+	struct hid_interface h;
+	const struct takt_hw_device *d;
+	long id;
+	int pct = -1;
+
+	if (argc < 4 || strcmp(argv[2], "battery") != 0) {
+		fprintf(stderr, "usage: takt hw battery <hid_id>\n");
+		return 1;
+	}
+	id = parse_id_arg(argv[3]);
+	if (id < 0) {
+		fprintf(stderr, "invalid HID id: %s\n", argv[3]);
+		return 1;
+	}
+	if (hid_find(HID_SYSFS, (int)id, &h)) {
+		fprintf(stderr, "no HID interface with id %ld\n", id);
+		return 1;
+	}
+	d = takt_hw_lookup(h.vendor, h.product);
+	if (!d) {
+		printf("unsupported: %04x:%04x has no protocol adapter\n",
+		       h.vendor, h.product);
+		return 1;
+	}
+	if (!(d->caps & TAKT_HW_BATTERY)) {
+		printf("unsupported: %s does not expose battery\n", d->name);
+		return 1;
+	}
+	switch (takt_hw_battery_id((int)id, &pct)) {
+	case TAKT_HW_APPLIED:
+		printf("%s: battery %d%%\n", d->name, pct);
+		return 0;
+	case TAKT_HW_SENT:
+		printf("%s: battery sent-but-unverified\n", d->name);
+		return 0;
+	case TAKT_HW_UNSUPPORTED:
+		printf("unsupported\n");
+		return 1;
+	default:
+		fprintf(stderr, "%s: battery read failed (see docs/recovery)\n",
+			d->name);
+		return 1;
+	}
+}
+
 int main(int argc, char **argv)
 {
 	if (argc >= 2 && strcmp(argv[1], "daemon") == 0)
 		return cmd_daemon(argc, argv);
+	if (argc >= 3 && strcmp(argv[1], "hw") == 0)
+		return cmd_hw(argc, argv);
 	if (argc >= 3 && (strcmp(argv[1], "attach") == 0 ||
 			 strcmp(argv[1], "detach") == 0)) {
 		long id = parse_id_arg(argv[2]);
