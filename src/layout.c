@@ -64,10 +64,6 @@ int takt_layout_from_descriptor(const struct takt_descriptor *d,
 	}
 	if (!r)
 		return reject(reason, "no input report with X and Y", cfg);
-	// The parser's bit offsets start after any Report ID byte, and the
-	// transform cannot see that byte. Refuse rather than shift every bit.
-	if (r->id != 0)
-		return reject(reason, "numbered reports are not supported yet", cfg);
 	if (x->kind != TAKT_VARIABLE || y->kind != TAKT_VARIABLE)
 		return reject(reason, "X/Y are not variable fields", cfg);
 	if (x->bit_size < 1 || x->bit_size > 32 ||
@@ -76,13 +72,24 @@ int takt_layout_from_descriptor(const struct takt_descriptor *d,
 	if (x->logical_min > x->logical_max || y->logical_min > y->logical_max)
 		return reject(reason, "inverted logical range", cfg);
 
-	// The BPF hook only has inlined branches for 3- and 6-byte reports.
+	// The BPF hook only has inlined branches for 3-, 6- and 7-byte reports.
 	bytes = (r->payload_bits + 7) / 8;
-	if (bytes != 3 && bytes != 6)
-		return reject(reason, "report is not 3 or 6 bytes", cfg);
+	// A numbered report carries its ID byte at data[0], which the hook sees
+	// as part of the buffer, so the on-the-wire size is one byte larger.
+	if (r->id != 0)
+		bytes += 1;
+	if (bytes != 3 && bytes != 6 && bytes != 7)
+		return reject(reason, "report is not 3, 6 or 7 bytes", cfg);
 
 	fill_field(&cfg->x, x);
 	fill_field(&cfg->y, y);
+	// The parser's bit offsets are relative to the payload. For a numbered
+	// report the hook sees the ID byte first, so shift every offset past it.
+	if (r->id != 0) {
+		cfg->x.bit_offset += 8;
+		cfg->y.bit_offset += 8;
+	}
 	cfg->payload_size = bytes;
+	cfg->report_id = r->id;
 	return 0;
 }
