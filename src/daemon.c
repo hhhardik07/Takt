@@ -2,6 +2,7 @@
 // Unix socket. Runs privileged; the CLI is the unprivileged client.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -16,16 +17,22 @@
 #include <bpf/libbpf.h>
 
 #include "takt/bpf_config.h"
+#include "takt/descriptor.h"
+#include "takt/hid.h"
 #include "takt/ipc.h"
+#include "takt/layout.h"
 #include "takt/transform.h"
 
 #define MAX_DEVICES 16
+// Same sysfs root the CLI uses for enumeration (src/cli.c).
+#define HID_SYSFS "/sys/bus/hid/devices"
 
 struct device_link {
 	int hid_id;
 	struct mouse_transform_bpf *skel;
 	struct bpf_link *link;
 	struct takt_report_cfg cfg;
+	char sysfs_path[PATH_MAX];	// the interface node; gone = unplugged
 };
 
 static struct device_link devices[MAX_DEVICES];
@@ -48,18 +55,57 @@ static struct device_link *find_device(int hid_id)
 	return NULL;
 }
 
+// Removes devices whose sysfs node is gone (unplugged or unbound). Checked on
+// every request and on every hotplug event, so no link outlives its device.
+static void drop_removed_devices(void)
+{
+	int i = 0;
+
+	while (i < device_count) {
+		struct stat st;
+
+		if (stat(devices[i].sysfs_path, &st) == 0) {
+			i++;
+			continue;
+		}
+		takt_transform_destroy(devices[i].link, devices[i].skel);
+		devices[i] = devices[--device_count];
+	}
+}
+
 static int attach_device(int hid_id)
 {
-	struct takt_report_cfg cfg = {};	// pass-through until CONFIG exists
+	struct takt_report_cfg cfg = {};	// layout from the descriptor, pass-through
 	struct mouse_transform_bpf *skel;
 	struct bpf_link *link;
+	struct hid_interface iface;
+	struct takt_descriptor desc;
+	const char *reason = NULL;
+	unsigned char *raw;
+	int len, err;
 
 	if (hid_id < 0)
 		return -EINVAL;
+	drop_removed_devices();
 	if (find_device(hid_id))
 		return 0;		// idempotent
 	if (device_count >= MAX_DEVICES)
 		return -ENOSPC;
+	if (hid_find(HID_SYSFS, hid_id, &iface))
+		return -ENODEV;
+	len = hid_read_descriptor(&iface, &raw);
+	if (len < 0)
+		return -EIO;
+	err = takt_descriptor_parse(raw, (size_t)len, &desc);
+	free(raw);
+	if (err)
+		return err;
+	err = takt_layout_from_descriptor(&desc, &cfg, &reason);
+	takt_descriptor_free(&desc);
+	if (err) {
+		fprintf(stderr, "attach %d: %s\n", hid_id, reason);
+		return err;
+	}
 	link = takt_transform_attach(&skel, hid_id, &cfg);
 	if (!link)
 		return -EIO;
@@ -67,14 +113,19 @@ static int attach_device(int hid_id)
 	devices[device_count].skel = skel;
 	devices[device_count].link = link;
 	devices[device_count].cfg = cfg;
+	snprintf(devices[device_count].sysfs_path,
+		 sizeof(devices[device_count].sysfs_path), "%s",
+		 iface.sysfs_path);
 	device_count++;
 	return 0;
 }
 
 static int detach_device(int hid_id)
 {
-	struct device_link *dev = find_device(hid_id);
+	struct device_link *dev;
 
+	drop_removed_devices();
+	dev = find_device(hid_id);
 	if (!dev)
 		return -ENOENT;
 	takt_transform_destroy(dev->link, dev->skel);
@@ -212,6 +263,7 @@ static void handle_client(int fd)
 	int err, i;
 	size_t off;
 
+	drop_removed_devices();	// every request sees only live devices
 	n = read(fd, line, sizeof(line) - 1);
 	if (n <= 0)
 		return;
