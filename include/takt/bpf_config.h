@@ -25,6 +25,11 @@ struct takt_report_cfg {
 	unsigned int payload_size;	// bytes the program may touch
 	struct takt_field_cfg x;
 	struct takt_field_cfg y;
+	// Report ID of the report being transformed. 0 means the report is
+	// unnumbered. For a numbered report the hook checks data[0] against
+	// this before touching anything, so sibling reports on the same device
+	// are never rewritten.
+	unsigned int report_id;
 };
 
 #endif
