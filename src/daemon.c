@@ -25,6 +25,7 @@ struct device_link {
 	int hid_id;
 	struct mouse_transform_bpf *skel;
 	struct bpf_link *link;
+	struct takt_report_cfg cfg;
 };
 
 static struct device_link devices[MAX_DEVICES];
@@ -65,6 +66,7 @@ static int attach_device(int hid_id)
 	devices[device_count].hid_id = hid_id;
 	devices[device_count].skel = skel;
 	devices[device_count].link = link;
+	devices[device_count].cfg = cfg;
 	device_count++;
 	return 0;
 }
@@ -91,6 +93,116 @@ static long parse_id(const char *s)
 	return v;
 }
 
+// Parses a signed decimal; returns 0 on success.
+static int parse_long(const char *s, long *out)
+{
+	char *end;
+	long v = strtol(s, &end, 10);
+
+	if (*end || end == s)
+		return -1;
+	*out = v;
+	return 0;
+}
+
+// Applies one "key=value" to a field config. Returns 0 or -EINVAL.
+static int field_kv(struct takt_field_cfg *f, char *kv)
+{
+	char *value = strchr(kv, '=');
+	long v;
+
+	if (!value)
+		return -EINVAL;
+	*value++ = '\0';
+
+	if (strcmp(kv, "scale") == 0) {
+		char *slash = strchr(value, '/');
+
+		if (slash)
+			*slash = '\0';
+		if (parse_long(value, &v) || v == 0)
+			return -EINVAL;
+		f->scale_num = (int)v;
+		if (slash) {
+			if (parse_long(slash + 1, &v) || v <= 0)
+				return -EINVAL;
+			f->scale_den = (int)v;
+		} else {
+			f->scale_den = 1;
+		}
+		return 0;
+	}
+	if (parse_long(value, &v))
+		return -EINVAL;
+	if (strcmp(kv, "offset") == 0)
+		f->bit_offset = (unsigned int)v;
+	else if (strcmp(kv, "size") == 0)
+		f->bit_size = (unsigned int)v;
+	else if (strcmp(kv, "min") == 0)
+		f->logical_min = (int)v;
+	else if (strcmp(kv, "max") == 0)
+		f->logical_max = (int)v;
+	else if (strcmp(kv, "invert") == 0)
+		f->invert = v != 0;
+	else if (strcmp(kv, "deadzone") == 0)
+		f->dead_zone = (int)v;
+	else if (strcmp(kv, "signed") == 0)
+		f->is_signed = v != 0;
+	else if (strcmp(kv, "relative") == 0)
+		f->relative = v != 0;
+	else
+		return -EINVAL;
+	return 0;
+}
+
+// "CONFIG <hid_id> <x|y> key=value ..." - updates the stored config and the
+// live map of that device.
+static void handle_config(char *args, char *reply, size_t reply_len)
+{
+	struct device_link *dev;
+	struct takt_field_cfg *f;
+	char *save = NULL, *tok;
+	__u32 key = 0;
+	long hid_id, v;
+
+	tok = strtok_r(args, " ", &save);
+	if (!tok || parse_long(tok, &hid_id))
+		goto invalid;
+	dev = find_device((int)hid_id);
+	if (!dev) {
+		snprintf(reply, reply_len, "ERR config no such device\n");
+		return;
+	}
+	tok = strtok_r(NULL, " ", &save);
+	if (!tok)
+		goto invalid;
+	if (strcmp(tok, "x") == 0)
+		f = &dev->cfg.x;
+	else if (strcmp(tok, "y") == 0)
+		f = &dev->cfg.y;
+	else
+		goto invalid;
+	while ((tok = strtok_r(NULL, " ", &save))) {
+		if (strncmp(tok, "payload=", 8) == 0) {
+			if (parse_long(tok + 8, &v) || v <= 0)
+				goto invalid;
+			dev->cfg.payload_size = (unsigned int)v;
+		} else if (field_kv(f, tok)) {
+			goto invalid;
+		}
+	}
+	dev->cfg.supported = 1;
+	if (bpf_map_update_elem(bpf_map__fd(dev->skel->maps.report_cfg), &key,
+			       &dev->cfg, BPF_ANY)) {
+		snprintf(reply, reply_len, "ERR config map update\n");
+		return;
+	}
+	snprintf(reply, reply_len, "OK\n");
+	return;
+invalid:
+	snprintf(reply, reply_len, "ERR config syntax\n");
+}
+
 static void handle_client(int fd)
 {
 	char line[TAKT_IPC_MAX_LINE];
@@ -114,6 +226,8 @@ static void handle_client(int fd)
 		hid_id = parse_id(line + 7);
 		err = hid_id < 0 ? -EINVAL : detach_device((int)hid_id);
 		snprintf(reply, sizeof(reply), err ? "ERR detach %d\n" : "OK\n", err);
+	} else if (strncmp(line, "CONFIG ", 7) == 0) {
+		handle_config(line + 7, reply, sizeof(reply));
 	} else if (strcmp(line, "LIST") == 0) {
 		off = snprintf(reply, sizeof(reply), "OK");
 		for (i = 0; i < device_count && off < sizeof(reply); i++)
@@ -168,6 +282,8 @@ int cmd_daemon(int argc, char **argv)
 {
 	const char *socket_path = getenv("TAKT_SOCKET");
 	struct sigaction sa = { .sa_handler = on_signal };
+	struct stat st;
+	gid_t socket_gid = 0;
 	int listen_fd, i;
 
 	if (!socket_path)
@@ -179,6 +295,8 @@ int cmd_daemon(int argc, char **argv)
 	listen_fd = socket_open(socket_path);
 	if (listen_fd < 0)
 		return 1;
+	if (stat(socket_path, &st) == 0)
+		socket_gid = st.st_gid;
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGTERM, &sa, NULL);
 	fprintf(stderr, "taktd listening on %s\n", socket_path);
@@ -202,10 +320,14 @@ int cmd_daemon(int argc, char **argv)
 			perror("accept");
 			break;
 		}
-		// Peer credentials are logged for now; the access policy is the
-		// next slice (spec Phase 5 task 10).
-		if (getsockopt(client_fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0)
-			fprintf(stderr, "client pid %d uid %d\n", cred.pid, cred.uid);
+		// Access policy: root, or a member of the socket's group.
+		if (getsockopt(client_fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) ||
+		    !(cred.uid == 0 || cred.gid == socket_gid)) {
+			write(client_fd, "ERR permission denied\n", 22);
+			close(client_fd);
+			continue;
+		}
+		fprintf(stderr, "client pid %d uid %d\n", cred.pid, cred.uid);
 		handle_client(client_fd);
 		close(client_fd);
 	}
