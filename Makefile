@@ -13,13 +13,14 @@ TEST      := tests/test_hid
 DESC_TEST := tests/test_descriptor
 TR_MATH_TEST := tests/test_transform_math
 LAYOUT_TEST  := tests/test_layout
+HW_TEST      := tests/test_hw
 
 all: $(TAKT) $(TARGET)
 
-$(TAKT): src/cli.c src/hid.c src/descriptor.c src/daemon.c src/transform.c src/layout.c \
- include/takt/hid.h include/takt/descriptor.h include/takt/ipc.h \
+$(TAKT): src/cli.c src/hid.c src/descriptor.c src/daemon.c src/transform.c src/layout.c src/hw.c \
+ include/takt/hid.h include/takt/descriptor.h include/takt/ipc.h include/takt/hw.h \
  include/takt/transform.h include/takt/bpf_config.h include/takt/layout.h $(SKELS)
-	$(CC) -g -O2 -Iinclude -I. -o $@ src/cli.c src/hid.c src/descriptor.c src/daemon.c src/transform.c src/layout.c -ludev -lbpf -lelf -lz
+	$(CC) -g -O2 -Iinclude -I. -o $@ src/cli.c src/hid.c src/descriptor.c src/daemon.c src/transform.c src/layout.c src/hw.c -ludev -lbpf -lelf -lz
 
 $(TEST): tests/test_hid.c src/hid.c include/takt/hid.h
 	$(CC) -g -O2 -Iinclude -o $@ tests/test_hid.c src/hid.c
@@ -33,11 +34,15 @@ $(TR_MATH_TEST): tests/test_transform_math.c include/takt/transform_math.h inclu
 $(LAYOUT_TEST): tests/test_layout.c src/layout.c src/descriptor.c include/takt/layout.h include/takt/descriptor.h include/takt/bpf_config.h
 	$(CC) -g -O2 -Iinclude -o $@ tests/test_layout.c src/layout.c src/descriptor.c
 
-test: $(TEST) $(DESC_TEST) $(TR_MATH_TEST) $(LAYOUT_TEST)
+$(HW_TEST): tests/test_hw.c src/hw.c include/takt/hw.h
+	$(CC) -g -O2 -Iinclude -o $@ tests/test_hw.c src/hw.c
+
+test: $(TEST) $(DESC_TEST) $(TR_MATH_TEST) $(LAYOUT_TEST) $(HW_TEST)
 	./$(TEST)
 	./$(DESC_TEST)
 	./$(TR_MATH_TEST)
 	./$(LAYOUT_TEST)
+	./$(HW_TEST)
 
 # Sanitizer run of every suite - catches memory bugs the plain build hides.
 ASAN_FLAGS := -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
